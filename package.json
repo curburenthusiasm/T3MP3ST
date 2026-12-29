@@ -37,6 +37,8 @@
     "field:drill": "node scripts/field-drill.mjs",
     "exploit:smoke": "node scripts/exploit-chain-smoke.mjs",
     "arsenal:smoke": "node scripts/arsenal-smoke.mjs",
+    "evidence:review": "node scripts/review-evidence.mjs",
+    "test:evidence": "node --test scripts/review-evidence.test.mjs",
     "arsenal:doctor": "node scripts/arsenal-doctor.mjs",
     "prompt:audit": "node scripts/prompt-audit.mjs",
     "cve:bench": "node scripts/cve-hunt-bench.mjs",

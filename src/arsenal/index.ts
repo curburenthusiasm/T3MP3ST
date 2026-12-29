@@ -3132,13 +3132,14 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
   // =============================================================================
   {
     name: 'cve_lookup',
-    description: 'Look up CVEs by ID or keyword — live NVD (CVSS/vector/published) + EPSS exploit probability, local DB fallback',
+    description: 'Reference only (asset applicability unverified). Look up CVEs by ID or keyword — live NVD (CVSS/vector/published) + EPSS exploit probability, local DB fallback',
     category: 'util',
     parameters: [
       { name: 'query', type: 'string', description: 'CVE ID (e.g. CVE-2024-4577) or keyword (e.g. log4j)', required: true },
     ],
     handler: async (context) => {
       const query = (context.parameters.query as string).trim();
+      const scope = 'Reference only. Asset applicability and patch status unverified.';
       const q = query.toLowerCase();
       const cveIdMatch = /^CVE-\d{4}-\d{4,}$/i.exec(q);
 
@@ -3188,19 +3189,10 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
         } catch { /* EPSS unreachable */ }
 
         if (found || parts.length > 0) {
-          const risk = cvssBase !== null && cvssBase >= 9.0 ? 'critical'
-            : cvssBase !== null && cvssBase >= 7.0 ? 'high'
-            : cvssBase !== null && cvssBase >= 4.0 ? 'medium' : 'info';
-          const high = risk === 'critical' || risk === 'high';
           return {
             success: true,
-            output: parts.join('\n'),
-            findings: [{
-              title: `CVE Intelligence: ${cveId}`,
-              severity: (high ? 'high' : 'info') as 'high' | 'info',
-              details: parts.join(' | ').slice(0, 400),
-              ...(cveIdMatch ? { cve: [cveId] } : {}),
-            }],
+            output: [scope, ...parts].join('\n'),
+            findings: [],
           };
         }
         // NVD+EPSS both failed — fall back to local DB
@@ -3214,7 +3206,7 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
       if (matches.length === 0) {
         return {
           success: true,
-          output: `CVE Lookup for "${query}":\nNo matching CVEs found (live NVD/EPSS unavailable or no local match; ${CVE_DATABASE.length} local entries).`,
+          output: `${scope}\nCVE Lookup for "${query}":\nNo matching CVEs found (live NVD/EPSS unavailable or no local match; ${CVE_DATABASE.length} local entries).`,
         };
       }
 
@@ -3224,12 +3216,8 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
 
       return {
         success: true,
-        output: `CVE Lookup for "${query}":\nFound ${matches.length} matching CVE(s):\n\n${output}`,
-        findings: matches.filter(m => m.cvss >= 9.0).length > 0 ? [{
-          title: 'Critical CVEs Found',
-          severity: 'critical' as const,
-          details: `Found ${matches.filter(m => m.cvss >= 9.0).length} critical CVEs (CVSS >= 9.0): ${matches.filter(m => m.cvss >= 9.0).map(m => m.id).join(', ')}`,
-        }] : undefined,
+        output: `${scope}\nCVE Lookup for "${query}":\nFound ${matches.length} matching CVE(s):\n\n${output}`,
+        findings: [],
       };
     },
   },
