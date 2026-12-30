@@ -118,6 +118,26 @@ function parseHttpx(raw: string): ToolFinding[] {
   return out;
 }
 
+// ── nmap -sV : one informational observation per explicitly open port ────────
+// Nmap's default text table includes the port, protocol, service, and (when detected) version.
+// Keep these as info observations; an open service/version alone is not a vulnerability verdict.
+function parseNmap(raw: string): ToolFinding[] {
+  const out: ToolFinding[] = [];
+  for (const line of String(raw).split(/\r?\n/)) {
+    const match = line.match(/^\s*(\d{1,5})\/(tcp|udp)\s+open\s+(\S+)(?:\s+(.+?))?\s*$/i);
+    if (!match) continue;
+    const [, port, protocol, service, version] = match;
+    const portNumber = Number(port);
+    if (portNumber < 1 || portNumber > 65535) continue;
+    out.push({
+      title: `Open service ${port}/${protocol.toLowerCase()} (${service})`,
+      severity: 'info',
+      details: version ? `${service} on ${port}/${protocol.toLowerCase()}: ${truncate(version, 240)}` : `${service} is open on ${port}/${protocol.toLowerCase()}.`,
+    });
+  }
+  return out;
+}
+
 // ── dalfox --format json : one finding per XSS probe ─────────────────────────
 function parseDalfox(raw: string): ToolFinding[] {
   const doc = jsonDoc(raw);
@@ -605,6 +625,7 @@ function parseWpscan(raw: string): ToolFinding[] {
 const PARSERS: Record<string, (raw: string) => ToolFinding[]> = {
   nuclei: parseNuclei,
   httpx: parseHttpx,
+  nmap: parseNmap,
   dalfox: parseDalfox,
   ffuf: parseFfuf,
   katana: parseKatana,

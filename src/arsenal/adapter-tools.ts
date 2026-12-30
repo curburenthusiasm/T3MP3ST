@@ -27,7 +27,11 @@ import type { ToolAdapter } from './catalog.js';
 import type { CustomTool, ToolContext, ToolResult } from '../types/index.js';
 import { parseToolOutput } from './parsers.js';
 import { existsSync } from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'node:url';
+import type { ToolContainerMount } from './container-runtime.js';
+
+const moduleDir = dirname(fileURLToPath(import.meta.url));
 
 // =============================================================================
 // INJECTED DEPENDENCIES
@@ -56,7 +60,7 @@ export interface AdapterToolDeps {
   runSubprocess: (
     command: string,
     args: string[],
-    options?: { timeout?: number; maxOutput?: number }
+    options?: { timeout?: number; maxOutput?: number; mounts?: ToolContainerMount[] }
   ) => Promise<SubprocessResult>;
   /** Same signature as `isToolAvailable` in src/arsenal/index.ts. */
   isToolAvailable: (command: string) => Promise<boolean>;
@@ -100,20 +104,37 @@ interface ArgTemplate {
   reportFile?: (reportBase: string) => string;
 }
 
+/** Resolve the local-only data directory (ignored by git; provisioned per workstation). */
+const localWordlists = (...parts: string[]): string => join(
+  process.env.T3MP3ST_DATA_DIR || join(moduleDir, '..', '..', 'data'),
+  'wordlists',
+  ...parts,
+);
+
 /**
- * Default wordlist for content-discovery adapters (ffuf/gobuster/feroxbuster).
- * Falls back to the bundled SecLists copy when the POSIX default path is
- * absent (Windows) — a missing wordlist previously made every dir-bruteforce
- * adapter fail outright. T3MP3ST_WORDLIST overrides both.
+ * Default list for content-discovery adapters (ffuf/gobuster/feroxbuster).
+ * Prefer a local SecLists snapshot, then distro-provided SecLists/dirb data.
+ * T3MP3ST_WORDLIST remains the explicit operator override.
  */
 function defaultWordlist(): string {
-  const env = process.env.T3MP3ST_WORDLIST;
-  if (env && existsSync(env)) return env;
-  const posix = '/usr/share/wordlists/dirb/common.txt';
-  if (existsSync(posix)) return posix;
-  const bundled = join(__dirname, '..', '..', 'tools', 'wordlists', 'common.txt');
-  if (existsSync(bundled)) return bundled;
-  return posix;
+  const candidates = [
+    process.env.T3MP3ST_WORDLIST,
+    localWordlists('web-content', 'common.txt'),
+    '/usr/share/seclists/Discovery/Web-Content/common.txt',
+    '/usr/share/wordlists/dirb/common.txt',
+    join(moduleDir, '..', '..', 'tools', 'wordlists', 'common.txt'),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  return candidates.find(candidate => existsSync(candidate)) ?? candidates[candidates.length - 2];
+}
+
+/** RockYou is an optional, local-only input for receipt-gated offline hash audits. */
+function defaultPasswordWordlist(): string {
+  const candidates = [
+    process.env.T3MP3ST_PASSWORD_WORDLIST,
+    '/usr/share/wordlists/rockyou.txt',
+    localWordlists('passwords', 'rockyou.txt'),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  return candidates.find(candidate => existsSync(candidate)) ?? candidates[candidates.length - 2];
 }
 
 const str = (v: unknown): string | undefined =>  typeof v === 'string' && v.trim() ? v.trim() : undefined;
@@ -206,6 +227,11 @@ const ARG_TEMPLATES: Record<string, ArgTemplate> = {
       args.push(target);
       return args;
     },
+  },
+  enum4linux: {
+    targetParam: 'target',
+    defaultTimeoutMs: 120_000,
+    build: (target) => ['-a', target],
   },
   nuclei: {
     targetParam: 'url',
@@ -475,7 +501,7 @@ const ARG_TEMPLATES: Record<string, ArgTemplate> = {
       const mode = str(params.mode) ?? '0';
       if (!/^\d{1,6}$/.test(mode)) throw new Error('hash mode must be a numeric Hashcat mode identifier.');
       const wordlist = auxiliaryArtifactPath(
-        str(params.wordlist) ?? '/usr/share/wordlists/rockyou.txt',
+        str(params.wordlist) ?? defaultPasswordWordlist(),
         'a local wordlist path',
       );
       return ['-m', mode, '--potfile-disable', artifactPath(target, params), wordlist];
@@ -525,6 +551,52 @@ const ARG_TEMPLATES: Record<string, ArgTemplate> = {
     targetParam: 'domain',
     defaultTimeoutMs: 60_000,
     build: (target) => [target],
+  },
+
+  // ── New adapters (2026-12-29 arsenal review) ──────────────────────────────────────────────────
+
+  'recon-ng': {
+    // recon-ng requires workspace + module invocation; a bare 'recon-ng <target>' opens an
+    // interactive shell. This template runs a single module in non-interactive mode.
+    targetParam: 'domain',
+    defaultTimeoutMs: 120_000,
+    build: (target, params) => {
+      const module = str(params.module) ?? 'recon/domains-hosts/hackertarget';
+      return ['-w', 'default', '-m', module, '-o', 'SOURCE=' + target, '--no-check'];
+    },
+  },
+  theHarvester: {
+    targetParam: 'domain',
+    defaultTimeoutMs: 180_000,
+    build: (target) => ['-d', target, '-b', 'all'],
+  },
+  masscan: {
+    targetParam: 'target',
+    defaultTimeoutMs: 300_000,
+    build: (target, params) => {
+      const ports = str(params.ports) ?? '1-1000';
+      const rate = str(params.rate) ?? '1000';
+      if (!/^[0-9,-]+$/.test(ports)) return ['-p1-1000', '--rate', rate, '--open', '-oJ', '-', target];
+      return ['-p' + ports, '--rate', rate, '--open', '-oJ', '-', target];
+    },
+  },
+  commix: {
+    targetParam: 'url',
+    defaultTimeoutMs: 300_000,
+    build: (target) => ['-u', target, '--batch'],
+  },
+  sslyze: {
+    targetParam: 'target',
+    defaultTimeoutMs: 120_000,
+    build: (target) => ['--json_out=-', target],
+  },
+  wfuzz: {
+    targetParam: 'url',
+    defaultTimeoutMs: 120_000,
+    build: (target, params) => {
+      const wordlist = str(params.wordlist) ?? defaultWordlist();
+      return ['-c', '-z', 'file,' + wordlist, '--hc', '404', target];
+    },
   },
 };
 
@@ -649,7 +721,8 @@ export function adapterToCustomTool(adapter: ToolAdapter, deps: AdapterToolDeps)
         ? { ...(context.parameters || {}), __reportBase: reportBase }
         : context.parameters || {};
       const argv = template.build(target ?? '', buildParams);
-      const result = await deps.runSubprocess(adapter.binary, argv, { timeout: template.defaultTimeoutMs });
+      const mounts = reportBase ? [{ source: dirname(reportBase), readOnly: false }] : undefined;
+      const result = await deps.runSubprocess(adapter.binary, argv, { timeout: template.defaultTimeoutMs, mounts });
 
       if (result.exitCode !== 0) {
         response = {
@@ -668,9 +741,12 @@ export function adapterToCustomTool(adapter: ToolAdapter, deps: AdapterToolDeps)
         }
 
         const findings = parseToolOutput(adapter.id, evidence);
+        const output = result.stderr.trim()
+          ? `${evidence}${evidence.endsWith('\n') || !evidence ? '' : '\n'}[stderr]\n${result.stderr.trimEnd()}`
+          : evidence;
         response = {
           success: true,
-          output: evidence,
+          output,
           ...(findings.length ? { findings } : {}),
         };
       }

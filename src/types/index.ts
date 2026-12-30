@@ -613,6 +613,7 @@ export interface CommandEvents {
   'command:started': void;
   'command:stopped': void;
   'command:paused': void;
+  'command:warning': string;
   'command:resumed': void;
   'tick': number;
   'operator:spawned': { id: string; archetype: OperatorArchetype };

@@ -11,9 +11,10 @@
 
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
+import { existsSync, realpathSync } from 'node:fs';
 import { execFile, spawn } from 'child_process';
 import { appendFile, mkdir, readFile, writeFile } from 'fs/promises';
-import { join } from 'path';
+import { isAbsolute, join, relative, resolve } from 'path';
 import { promisify } from 'util';
 import { createHash, randomUUID } from 'crypto';
 import { config, AVAILABLE_MODELS } from './config/index.js';
@@ -21,17 +22,22 @@ import { resolveModels } from './config/provider-models.js';
 import { initProxyFromConfig, configureProxy, getProxyStatus, checkIp, invalidateIpCache } from './net/proxy.js';
 import { redactString, redactLedgerText, redactSecrets } from './redact.js';
 import { LLMBackbone } from './llm/index.js';
-import { TempestCommand } from './index.js';
+import { TempestCommand, createToolContext } from './index.js';
+import { toolNameFor } from './arsenal/adapter-tools.js';
+import { containerToolPath, inspectToolContainer } from './arsenal/container-runtime.js';
 import { resolveMissionLaunchConfig, resolveMissionStatus } from './mission/http-lifecycle.js';
 import { OpGeneral } from './general/index.js';
 import type { Directive } from './general/index.js';
+import { resolveFindingsExportFormat, renderFindingsExport } from './reporting/findings-export.js';
+import { reportView } from './reporting/observation.js';
 import { detectLocalAgents, pingLocalAgent, runLocalAgent, syncLocalAgentSelection } from './agent/local-agents.js';
 import { FRONTIER_ARSENAL_MILESTONE, NETWORK_COMMANDS, SAFE_COMMANDS, TOOL_ADAPTERS, adapterForBinary, adaptersForFamily, summarizeToolCatalog } from './arsenal/catalog.js';
 import { AGENT_PROMPT_PACKS, FOREFRONT_PRESSURE_LANES, OPERATOR_RUNBOOKS, RESOURCE_PACKS, WORKFLOW_PRESETS, forefrontPressureForFamily, promptPacksForFamily, resourcesForFamily, runbookForFamily, searchResources, workflowPresetsForFamily } from './resources/index.js';
 import { AI_REDTEAM_PLAYBOOK, AI_REDTEAM_TECHNIQUE_IDS, aiRedTeamBriefing } from './resources/ai-redteam-playbook.js';
 import { OPERATOR_SYSTEM_PROMPTS, PLINIAN_OPERATOR_DOCTRINE, THE_FIXER_SYSTEM_PROMPT, resolveSystemPrompt } from './prompts/index.js';
 import { createTargetFromUrl, createTargetFromIP } from './target/index.js';
-import type { OperatorArchetype, LLMProvider } from './types/index.js';
+import { KillChainPhase } from './types/index.js';
+import type { Finding, OperatorArchetype, LLMProvider } from './types/index.js';
 import { listOperatorPrompts, setOperatorOverride, resetOperatorOverride, type OperatorOverride } from './operators/index.js';
 import { ingestRepoToSourceContext, runWhiteboxAnalysis, resolveRepoSourceForAnalysis, RepoCloneError, RepoPathError } from './recon/whitebox.js';
 import { initGrammars } from './recon/ts-grammars.js';
@@ -699,6 +705,10 @@ interface FindingRecord {
   claim: string;
   impact: string;
   severity: FindingSeverity;
+  /** Provenance gate from the live mission; only a passing tool gate is verified. */
+  provenance?: 'none' | 'context' | 'tool';
+  verification?: { passed: boolean; provenance: 'none' | 'context' | 'tool'; reasons: string[] };
+  assertedSeverity?: FindingSeverity;
   confidence: number;
   status: FindingStatus;
   evidenceIds: string[];
@@ -861,6 +871,10 @@ const watchCycleLedger = new Map<string, WatchCycleRecord>();
 const memoryCapsule = new Map<string, MemoryEntry>();
 const memoryProposals = new Map<string, MemoryProposal>();
 
+function severityRank(severity: FindingSeverity): number {
+  return ({ info: 0, low: 1, medium: 2, high: 3, critical: 4 })[severity];
+}
+
 /**
  * Mirror a live mission finding into the persistent findingsLedger (the one the
  * Evidence Vault reads via /api/findings). Mission findings otherwise live only in
@@ -873,21 +887,42 @@ function upsertMissionFindingToLedger(finding: {
   description?: string;
   severity?: unknown;
   targetId?: string;
+  assertedSeverity?: unknown;
+  verifyGate?: { passed?: boolean; provenance?: 'none' | 'context' | 'tool'; reasons?: string[] };
 }, missionId?: string): void {
   const title = typeof finding.title === 'string' && finding.title.trim() ? finding.title.trim() : 'Untitled finding';
-  const target = normalizeTargetValue(finding.targetId);
+  const resolvedTarget = finding.targetId
+    ? tempestCommand?.targetEnv.getTarget(finding.targetId)?.address
+    : undefined;
+  const target = normalizeTargetValue(resolvedTarget || (finding.targetId ? 'Unresolved target' : 'Unspecified target'));
   const dedupeKey = `${title.toLowerCase()}::${target.toLowerCase()}`;
   const existing = [...findingsLedger.values()].find(
     record => `${record.title.toLowerCase()}::${record.target.toLowerCase()}` === dedupeKey,
   );
   const now = nowIso();
-  const severity = normalizeSeverity(finding.severity);
+  const assertedSeverity = normalizeSeverity(finding.assertedSeverity ?? finding.severity);
+  const gateProvenance = finding.verifyGate?.provenance === 'context' || finding.verifyGate?.provenance === 'tool'
+    ? finding.verifyGate.provenance
+    : 'none';
+  const verified = finding.verifyGate?.passed === true && gateProvenance === 'tool';
+  const severityCap: FindingSeverity = gateProvenance === 'context' ? 'medium' : 'low';
+  const severity = verified || severityRank(assertedSeverity) <= severityRank(severityCap)
+    ? assertedSeverity
+    : severityCap;
+  const verification: NonNullable<FindingRecord['verification']> = {
+    passed: verified,
+    provenance: gateProvenance,
+    reasons: Array.isArray(finding.verifyGate?.reasons) ? finding.verifyGate.reasons : ['No passing tool-verification gate was attached.'],
+  };
   const claim = typeof finding.description === 'string' && finding.description.trim()
     ? redactLedgerText(finding.description.trim())
     : 'Claim pending evidence review.';
 
   if (existing) {
     existing.severity = severity;
+    existing.assertedSeverity = assertedSeverity !== severity ? assertedSeverity : undefined;
+    existing.provenance = gateProvenance;
+    existing.verification = verification;
     existing.claim = claim;
     if (missionId) existing.missionId = missionId;
     existing.updatedAt = now;
@@ -905,6 +940,9 @@ function upsertMissionFindingToLedger(finding: {
     claim,
     impact: '',
     severity,
+    provenance: gateProvenance,
+    verification,
+    assertedSeverity: assertedSeverity !== severity ? assertedSeverity : undefined,
     confidence: 0.5,
     status: 'open',
     evidenceIds: [],
@@ -1264,6 +1302,11 @@ function wildcardHostFromTarget(target: string): string {
 function approvalMatches(approval: ApprovalRequest, action: GuardAction, target: string): boolean {
   if (approval.action !== action) return false;
   if (approval.target === '*') return action === 'model_call' || action === 'autonomous_execution';
+  // Network receipts are host-scoped, but local artifact receipts must bind to the exact path;
+  // hostFromTarget() intentionally yields no host for filesystem paths.
+  if (isAbsolute(approval.target) || isAbsolute(target)) {
+    return isAbsolute(approval.target) && isAbsolute(target) && resolve(approval.target) === resolve(target);
+  }
   if (targetUsesWildcard(approval.target) && !approval.wildcardOptIn) return false;
   const approvalHost = targetUsesWildcard(approval.target) ? wildcardHostFromTarget(approval.target) : hostFromTarget(approval.target);
   const targetHost = hostFromTarget(target);
@@ -4502,7 +4545,7 @@ function healthPayload(): Record<string, unknown> {
   };
 }
 
-async function inspectToolAvailability(): Promise<Array<{ id: string; name: string; displayName: string; binary: string; available: boolean; path?: string; category: string; risk: string; execution: string; networked: boolean; requiredFor: string[]; installHint: string; commandHint: string; parserStatus: string; note?: string }>> {
+async function inspectToolAvailability(): Promise<Array<{ id: string; name: string; displayName: string; binary: string; available: boolean; path?: string; executionSource?: 'container' | 'host'; category: string; risk: string; execution: string; networked: boolean; requiredFor: string[]; installHint: string; commandHint: string; parserStatus: string; note?: string }>> {
   const requiredFor: Record<string, string[]> = {
     file: ['field_drill', 'local_artifact_inspection'],
     curl: ['api_smoke', 'http_probe'],
@@ -4526,12 +4569,33 @@ async function inspectToolAvailability(): Promise<Array<{ id: string; name: stri
     parserStatus: 'text' as const,
     notes: 'Repository context for local evidence and provenance.',
   }];
-return Promise.all(adapters.map(async adapter => {
-try {
-// Windows has `where.exe`, POSIX has `which` — a bare `which` makes every
-// installed tool look missing on win32 (same fix as Arsenal.isToolAvailable).
-const probe = process.platform === 'win32' ? 'where' : 'which';
-const { stdout } = await execFileAsync(probe, [adapter.binary], { timeout: 1500 });
+  const container = await inspectToolContainer(adapters.map(adapter => adapter.binary));
+  return Promise.all(adapters.map(async adapter => {
+    const containerPath = container.tools[adapter.binary];
+    if (containerPath) {
+      return {
+        id: adapter.id,
+        name: adapter.binary,
+        displayName: adapter.name,
+        binary: adapter.binary,
+        available: true,
+        path: `${container.image}:${containerPath}`,
+        executionSource: 'container' as const,
+        category: adapter.category,
+        risk: adapter.risk,
+        execution: adapter.execution,
+        networked: adapter.networked,
+        requiredFor: requiredFor[adapter.binary] || adapter.evidenceKinds,
+        installHint: adapter.installHint,
+        commandHint: adapter.commandHint,
+        parserStatus: adapter.parserStatus,
+      };
+    }
+    try {
+      // Windows has `where.exe`, POSIX has `which` — a bare `which` makes every
+      // installed tool look missing on win32.
+      const probe = process.platform === 'win32' ? 'where' : 'which';
+      const { stdout } = await execFileAsync(probe, [adapter.binary], { timeout: 1500 });
       return {
         id: adapter.id,
         name: adapter.binary,
@@ -4539,6 +4603,7 @@ const { stdout } = await execFileAsync(probe, [adapter.binary], { timeout: 1500 
         binary: adapter.binary,
         available: true,
         path: stdout.trim(),
+        executionSource: 'host' as const,
         category: adapter.category,
         risk: adapter.risk,
         execution: adapter.execution,
@@ -4563,7 +4628,7 @@ const { stdout } = await execFileAsync(probe, [adapter.binary], { timeout: 1500 
         installHint: adapter.installHint,
         commandHint: adapter.commandHint,
         parserStatus: adapter.parserStatus,
-        note: requiredFor[adapter.binary]?.length ? 'Install to unlock this workflow.' : adapter.notes,
+        note: requiredFor[adapter.binary]?.length ? 'Install in the configured tools image or on the host to unlock this workflow.' : adapter.notes,
       };
     }
   }));
@@ -4649,11 +4714,13 @@ async function buildArsenalStatus(family?: string): Promise<Record<string, unkno
   const normalizedFamily = family ? normalizeMissionFamily(family, 'web_api') : undefined;
   const catalog = adaptersForFamily(normalizedFamily);
   const availability = await inspectToolAvailability();
+  const toolRuntime = await inspectToolContainer(catalog.map(adapter => adapter.binary));
   const availabilityById = new Map(availability.map(tool => [tool.id, tool]));
   const tools = catalog.map(adapter => ({
     ...adapter,
     available: availabilityById.get(adapter.id)?.available || false,
     path: availabilityById.get(adapter.id)?.path || null,
+    executionSource: availabilityById.get(adapter.id)?.executionSource || null,
     status: availabilityById.get(adapter.id)?.available
       ? 'installed'
       : adapter.execution === 'catalog_only'
@@ -4682,6 +4749,14 @@ async function buildArsenalStatus(family?: string): Promise<Record<string, unkno
     },
     tools,
     missingCommandReady,
+    toolRuntime: {
+      configured: toolRuntime.configured,
+      runtime: toolRuntime.runtime,
+      image: toolRuntime.image,
+      state: toolRuntime.state,
+      error: toolRuntime.error,
+      availableTools: Object.keys(toolRuntime.tools).length,
+    },
     policy: {
       genericExecution: '/api/tools/execute only accepts command-ready allowlisted binaries.',
       approval: 'Networked or active commands require ScopeGuard receipts unless they target local loopback/lab fixtures.',
@@ -5734,6 +5809,7 @@ app.get('/api/findings/export', (req: Request, res: Response) => {
     id: f.id, title: f.title, severity: f.severity, status: f.status, family: f.family,
     target: f.target, claim: f.claim, confidence: f.confidence, recommendedFix: f.recommendedFix,
     createdAt: f.createdAt, updatedAt: f.updatedAt,
+    reviewStatus: 'unverified', reviewReason: 'This ledger export has no independent execution record.',
   }));
   if (format === 'json') {
     res.setHeader('Content-Type', 'application/json');
@@ -5744,7 +5820,7 @@ app.get('/api/findings/export', (req: Request, res: Response) => {
     const s = String(v ?? '');
     return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
-  const header = ['id', 'title', 'severity', 'status', 'family', 'target', 'claim', 'confidence', 'recommendedFix', 'createdAt', 'updatedAt'];
+  const header = ['id', 'title', 'severity', 'status', 'family', 'target', 'claim', 'confidence', 'recommendedFix', 'createdAt', 'updatedAt', 'reviewStatus', 'reviewReason'];
   const rows = clean.map((f) => header.map((h) => esc((f as unknown as Record<string, unknown>)[h])).join(','));
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="findings-${new Date().toISOString().slice(0, 10)}.csv"`);
@@ -6271,6 +6347,151 @@ app.post('/api/tools/execute', async (req: Request, res: Response): Promise<void
   res.json(result);
 });
 
+/**
+ * Execute one real, catalog-backed Arsenal adapter from the War Room. Unlike the old UI
+ * `runTool()` placeholder, this route invokes the registered tool handler, so its output comes
+ * from the host binary or configured Kali+ image and is parsed into evidence-backed findings.
+ */
+app.post('/api/arsenal/run', async (req: Request, res: Response): Promise<void> => {
+  const body = req.body as Record<string, unknown>;
+  const requested = String(body.toolId || '').trim();
+  const adapter = TOOL_ADAPTERS.find(item => item.id === requested || item.binary === requested);
+  if (!adapter) {
+    res.status(404).json({ success: false, error: `No executable Arsenal adapter is registered for '${requested}'. The visual catalog may contain planning-only entries.` });
+    return;
+  }
+  if (adapter.execution === 'catalog_only' || adapter.execution === 'import_only') {
+    res.status(403).json({ success: false, error: `${adapter.name} is ${adapter.execution}; it has no runnable adapter.` });
+    return;
+  }
+
+  const command = getTempestCommand();
+  if (!command) {
+    res.status(409).json({ success: false, error: 'Start a scoped War Room mission first; live tool runs are attached to its Arsenal and approval state.' });
+    return;
+  }
+  const toolName = toolNameFor(adapter);
+  const tool = command.arsenal.getTool(toolName);
+  if (!tool) {
+    res.status(503).json({
+      success: false,
+      error: `${adapter.name} is not armed in this server process. Restart the server with T3MP3ST_FULL_ARSENAL=1; configure T3MP3ST_TOOLS_IMAGE to execute it from Kali+ when it is not installed on the host.`,
+    });
+    return;
+  }
+
+  const requiredParameter = tool.parameters?.find(parameter => parameter.required)?.name || 'target';
+  const target = normalizeTargetValue(body.target);
+  if (adapter.networked && (!target || target === 'local-lab')) {
+    res.status(400).json({ success: false, error: `${adapter.name} requires an explicit target URL or host.` });
+    return;
+  }
+  if (adapter.networked && ['url', 'endpoint', 'base_url'].includes(requiredParameter) && !/^https?:\/\//i.test(target)) {
+    res.status(400).json({ success: false, error: `${adapter.name} requires a full http:// or https:// URL; enter the exact web endpoint to scan.` });
+    return;
+  }
+  if (adapter.networked && ['url', 'endpoint', 'base_url'].includes(requiredParameter)) {
+    try {
+      const parsedTarget = new URL(target);
+      if (!parsedTarget.hostname || parsedTarget.username || parsedTarget.password) throw new Error('invalid URL');
+    } catch {
+      res.status(400).json({ success: false, error: `${adapter.name} requires a valid http(s) URL without embedded credentials.` });
+      return;
+    }
+  }
+  if (!adapter.networked && (!target || target === 'local-lab')) {
+    res.status(400).json({ success: false, error: `${adapter.name} requires an artifact path inside T3MP3ST_ARTIFACTS_DIR.` });
+    return;
+  }
+  if (target.startsWith('-') || /[\r\n\0]/.test(target) || target.length > 2048) {
+    res.status(400).json({ success: false, error: 'Target must be a single, bounded host/URL or artifact path; option-looking targets are refused.' });
+    return;
+  }
+
+  let artifactPath: string | null = null;
+  if (!adapter.networked && target !== 'local-lab') {
+    const artifactRoot = process.env.T3MP3ST_ARTIFACTS_DIR?.trim();
+    if (!artifactRoot || !existsSync(artifactRoot)) {
+      res.status(409).json({ success: false, error: 'Local-file tools require T3MP3ST_ARTIFACTS_DIR to point at a dedicated artifact directory.' });
+      return;
+    }
+    try {
+      const root = realpathSync(artifactRoot);
+      const candidate = realpathSync(target);
+      const withinRoot = relative(root, candidate);
+      if (withinRoot === '..' || withinRoot.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(withinRoot)) {
+        res.status(403).json({ success: false, error: 'Artifact path must remain inside T3MP3ST_ARTIFACTS_DIR.' });
+        return;
+      }
+      artifactPath = candidate;
+    } catch {
+      res.status(400).json({ success: false, error: 'Artifact path does not exist or cannot be resolved.' });
+      return;
+    }
+  }
+
+  let targetContext;
+  if (adapter.networked) {
+    const zone = isLocalOrPrivateTarget(target) ? 'internal' : 'external';
+    try {
+      targetContext = target.includes('://')
+        ? createTargetFromUrl(target, zone)
+        : createTargetFromIP(hostFromTarget(target), zone);
+    } catch {
+      res.status(400).json({ success: false, error: `${adapter.name} target is not a valid host or URL.` });
+      return;
+    }
+  }
+
+  const authorizationTarget = adapter.networked ? target : (artifactPath || 'local-host');
+  const guard = guardAction(body, 'command_execution', authorizationTarget, `Run ${adapter.binary} against ${authorizationTarget}`);
+  if (!guard.allowed) { blockForApproval(res, guard); return; }
+
+  const targetValue = artifactPath || target;
+  const parameters: Record<string, unknown> = {
+    [requiredParameter]: targetValue,
+    target: targetValue,
+    url: targetValue,
+    host: targetValue,
+    file: targetValue,
+    path: targetValue,
+    artifact: targetValue,
+  };
+  const startedAt = Date.now();
+  try {
+    const result = await command.arsenal.execute(toolName, createToolContext(targetContext, parameters));
+    const containerBinary = await containerToolPath(adapter.binary);
+    const output = result.output || result.error || '';
+    const outputSupportsFinding = result.success && Boolean(output.trim());
+    const checkedAt = Date.now();
+    res.json({
+      success: result.success,
+      toolId: adapter.id,
+      tool: adapter.name,
+      target: adapter.networked ? target : 'local artifact',
+      output,
+      error: result.error,
+      findings: (result.findings || []).map(finding => ({
+        ...finding,
+        provenance: outputSupportsFinding ? 'tool' : 'none',
+        toolName: adapter.binary,
+        toolOutput: output,
+        evidence: outputSupportsFinding ? [{ type: 'output', content: output, timestamp: checkedAt, metadata: { tool: adapter.binary } }] : [],
+        verifyGate: outputSupportsFinding
+          ? { passed: true, provenance: 'tool', reasons: [], checkedAt }
+          : { passed: false, provenance: 'none', reasons: ['The adapter returned no output to support this parsed finding.'], checkedAt },
+      })),
+      durationMs: Date.now() - startedAt,
+      executionSource: containerBinary
+        ? `Kali+ container ${process.env.T3MP3ST_TOOLS_IMAGE} (${containerBinary})`
+        : 'host adapter',
+      approvalId: guard.approval?.id || null,
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, toolId: adapter.id, error: String((error as Error)?.message || error), durationMs: Date.now() - startedAt });
+  }
+});
+
 app.post('/api/tools/recon', async (req: Request, res: Response): Promise<void> => {
   const body = req.body as Record<string, unknown>;
   const target = normalizeTargetValue(body.target);
@@ -6489,6 +6710,174 @@ app.post('/api/mission/start', async (req: Request, res: Response): Promise<void
       }
     }
 
+    // Engage must produce live Kali evidence instead of relying on an LLM to decide whether to
+    // call a tool. Run a bounded reconnaissance pair against each explicitly registered mission
+    // target, through the same Arsenal instance and its target-scope / capability gates. The
+    // mission_execution receipt above is the authorization boundary; no additional target or
+    // caller-supplied command/flags are accepted here. This path is intentionally Kali-image-only:
+    // when the configured image/runtime/tool is unavailable, return an honest unavailable result
+    // instead of silently substituting host tools or fabricated/sample data.
+    const kaliRecon: Array<Record<string, unknown>> = [];
+    if (process.env.T3MP3ST_TOOLS_IMAGE?.trim()) {
+      const kaliStatus = await inspectToolContainer(['httpx', 'nmap']);
+      const reconAdapters = [
+        TOOL_ADAPTERS.find(adapter => adapter.id === 'httpx'),
+        TOOL_ADAPTERS.find(adapter => adapter.id === 'nmap'),
+      ].filter((adapter): adapter is NonNullable<typeof adapter> => Boolean(adapter));
+
+      for (const missionTarget of cmd.targetEnv.getAllTargets()) {
+        const metadata = missionTarget.metadata || {};
+        const origin = typeof metadata.origin === 'string' ? metadata.origin : '';
+        const path = typeof metadata.path === 'string' ? metadata.path : '';
+        const webUrl = origin ? `${origin}${path}` : (missionTarget.protocol
+          ? `${missionTarget.protocol}://${missionTarget.address}${missionTarget.port ? `:${missionTarget.port}` : ''}`
+          : '');
+        const targetRuns = reconAdapters.filter(adapter => adapter.id !== 'httpx' || Boolean(webUrl));
+
+        for (const adapter of targetRuns) {
+          const startedAt = Date.now();
+          const toolName = toolNameFor(adapter);
+          const imageBinary = kaliStatus.tools[adapter.binary];
+          if (kaliStatus.state !== 'ready' || !imageBinary) {
+            kaliRecon.push({
+              success: false,
+              toolId: adapter.id,
+              tool: adapter.name,
+              target: missionTarget.address,
+              error: kaliStatus.error || `${adapter.binary} is not present in configured Kali+ image ${kaliStatus.image || process.env.T3MP3ST_TOOLS_IMAGE}.`,
+              executionSource: 'Kali+ unavailable',
+            });
+            continue;
+          }
+
+          try {
+            const parameters: Record<string, unknown> = adapter.id === 'httpx'
+              ? { url: webUrl, target: missionTarget.address }
+              : { target: missionTarget.address };
+            const result = await cmd.arsenal.execute(toolName, createToolContext(missionTarget, parameters));
+            const output = result.output || result.error || '';
+            const supportsFindings = result.success && Boolean(output.trim());
+            const checkedAt = Date.now();
+            const parsedFindings = result.findings || [];
+            kaliRecon.push({
+              success: result.success,
+              toolId: adapter.id,
+              tool: adapter.name,
+              target: missionTarget.address,
+              output,
+              error: result.error,
+              durationMs: Date.now() - startedAt,
+              executionSource: `Kali+ container ${kaliStatus.image} (${imageBinary})`,
+              findingCount: parsedFindings.length,
+              findingsTruncated: parsedFindings.length > 100,
+              // Keep each observation's evidence specific to its parsed record. The full raw output
+              // is returned once at tool-result level; copying it into every parsed port would make
+              // large Nmap results balloon into multi-megabyte duplicate payloads.
+              findings: parsedFindings.slice(0, 100).map(finding => {
+                const observationEvidence = `${finding.title}: ${finding.details}`.slice(0, 800);
+                return {
+                ...finding,
+                provenance: supportsFindings ? 'tool' : 'none',
+                toolName: adapter.binary,
+                toolOutput: observationEvidence,
+                evidence: supportsFindings
+                  ? [{ type: 'output', content: observationEvidence, timestamp: checkedAt, metadata: { tool: adapter.binary, source: 'kali-container' } }]
+                  : [],
+                verifyGate: supportsFindings
+                  ? { passed: true, provenance: 'tool', reasons: [], checkedAt }
+                  : { passed: false, provenance: 'none', reasons: ['The Kali adapter returned no output to support this parsed finding.'], checkedAt },
+                };
+              }),
+            });
+          } catch (error) {
+            kaliRecon.push({
+              success: false,
+              toolId: adapter.id,
+              tool: adapter.name,
+              target: missionTarget.address,
+              error: String((error as Error)?.message || error),
+              durationMs: Date.now() - startedAt,
+              executionSource: `Kali+ container ${kaliStatus.image} (${imageBinary})`,
+            });
+          }
+        }
+      }
+    } else if (process.env.T3MP3ST_FULL_ARSENAL === '1') {
+      // HOST FALLBACK: when no Kali image is configured but FULL_ARSENAL is enabled,
+      // run the recon tools directly on the host via the Arsenal adapter system.
+      const reconAdapters = [
+        TOOL_ADAPTERS.find(adapter => adapter.id === 'httpx'),
+        TOOL_ADAPTERS.find(adapter => adapter.id === 'nmap'),
+      ].filter((adapter): adapter is NonNullable<typeof adapter> => Boolean(adapter));
+
+      for (const missionTarget of cmd.targetEnv.getAllTargets()) {
+        const metadata = missionTarget.metadata || {};
+        const origin = typeof metadata.origin === 'string' ? metadata.origin : '';
+        const path = typeof metadata.path === 'string' ? metadata.path : '';
+        const webUrl = origin ? `${origin}${path}` : (missionTarget.protocol
+          ? `${missionTarget.protocol}://${missionTarget.address}${missionTarget.port ? `:${missionTarget.port}` : ''}`
+          : '');
+        const targetRuns = reconAdapters.filter(adapter => adapter.id !== 'httpx' || Boolean(webUrl));
+
+        for (const adapter of targetRuns) {
+          const startedAt = Date.now();
+          const toolName = toolNameFor(adapter);
+          try {
+            const parameters: Record<string, unknown> = adapter.id === 'httpx'
+              ? { url: webUrl, target: missionTarget.address }
+              : { target: missionTarget.address };
+            const result = await cmd.arsenal.execute(toolName, createToolContext(missionTarget, parameters));
+            const output = result.output || result.error || '';
+            const supportsFindings = result.success && Boolean(output.trim());
+            const checkedAt = Date.now();
+            const parsedFindings = result.findings || [];
+            kaliRecon.push({
+              success: result.success,
+              toolId: adapter.id,
+              tool: adapter.name,
+              target: missionTarget.address,
+              output,
+              error: result.error,
+              durationMs: Date.now() - startedAt,
+              executionSource: 'host (T3MP3ST_FULL_ARSENAL)',
+              findingCount: parsedFindings.length,
+              findings: parsedFindings.slice(0, 100).map(finding => {
+                const observationEvidence = `${finding.title}: ${finding.details}`.slice(0, 800);
+                return {
+                  ...finding,
+                  provenance: supportsFindings ? 'tool' : 'none',
+                  toolName: adapter.binary,
+                  toolOutput: observationEvidence,
+                  evidence: supportsFindings
+                    ? [{ type: 'output', content: observationEvidence, timestamp: checkedAt, metadata: { tool: adapter.binary, source: 'host-arsenal' } }]
+                    : [],
+                  verifyGate: supportsFindings
+                    ? { passed: true, provenance: 'tool' as const, reasons: [], checkedAt }
+                    : { passed: false, provenance: 'none' as const, reasons: ['Host tool returned no output for this finding.'], checkedAt },
+                };
+              }),
+            });
+          } catch (error) {
+            kaliRecon.push({
+              success: false,
+              toolId: adapter.id,
+              tool: adapter.name,
+              target: missionTarget.address,
+              error: String((error as Error)?.message || error),
+              durationMs: Date.now() - startedAt,
+              executionSource: 'host (T3MP3ST_FULL_ARSENAL)',
+            });
+          }
+        }
+      }
+    } else {
+      kaliRecon.push({
+        success: false,
+        error: 'Kali+ image is not configured for this server process (set T3MP3ST_TOOLS_IMAGE and restart, or set T3MP3ST_FULL_ARSENAL=1 to use host-installed tools).',
+        executionSource: 'Kali+ unavailable',
+      });
+    }
+
       // White-box wiring (OPTIONAL): if the caller passed a LOCAL repo path that
       // exists on disk, ingest + security-rank it and feed the packed source into
       // the command before it starts, so operators analyze real source you own
@@ -6530,6 +6919,38 @@ app.post('/api/mission/start', async (req: Request, res: Response): Promise<void
       // Start the command loop (auto-creates mission, auto-dispatches tasks)
       cmd.start();
 
+      // Put parsed Kali observations in the server-side mission vault as well as returning them to
+      // the browser. The vault independently verifies their attached output evidence; only its
+      // gate result is emitted/persisted, so the API's presentation layer cannot self-certify them.
+      const targetByAddress = new Map(cmd.targetEnv.getAllTargets().map(target => [target.address, target]));
+      for (const run of kaliRecon) {
+        const target = targetByAddress.get(String(run.target || ''));
+        if (!target || !Array.isArray(run.findings)) continue;
+        for (const rawFinding of run.findings as Array<Record<string, unknown>>) {
+          const evidence = Array.isArray(rawFinding.evidence) ? rawFinding.evidence as Finding['evidence'] : [];
+          const finding: Finding = {
+            id: randomUUID(),
+            title: String(rawFinding.title || `${String(run.tool || 'Kali tool')} observation`),
+            description: String(rawFinding.details || rawFinding.title || 'Kali tool observation'),
+            severity: (['critical', 'high', 'medium', 'low', 'info'].includes(String(rawFinding.severity))
+              ? String(rawFinding.severity)
+              : 'info') as Finding['severity'],
+            targetId: target.id,
+            operatorId: 'kali-recon',
+            phase: KillChainPhase.RECON,
+            evidence,
+            discoveredAt: Date.now(),
+            ...(Array.isArray(rawFinding.cve) ? { cve: rawFinding.cve.map(String) } : {}),
+            ...(Array.isArray(rawFinding.cwe) ? { cwe: rawFinding.cwe.map(String) } : {}),
+            ...(typeof rawFinding.cvss === 'number' ? { cvss: rawFinding.cvss } : {}),
+            ...(typeof rawFinding.remediation === 'string' ? { remediation: rawFinding.remediation } : {}),
+          };
+          const stored = cmd.vault.addFinding(finding);
+          const verified = cmd.vault.verifyFinding(stored.id) || stored;
+          cmd.emit('finding:discovered', { finding: verified, operatorId: 'kali-recon' });
+        }
+      }
+
     broadcastEvent('mission:started', {
       name,
       targets: targets.map((t: any) => t.host || t),
@@ -6543,6 +6964,7 @@ app.post('/api/mission/start', async (req: Request, res: Response): Promise<void
       missionId: cmd.mission.getActiveMission()?.id,
       operators: spawnedOps,
       targets: cmd.targetEnv.getAllTargets().map(t => ({ id: t.id, address: t.address, type: t.type })),
+      kaliRecon,
       status: cmd.getStatus(),
       ...(whitebox ? { whitebox } : {}),
     });
@@ -6676,7 +7098,7 @@ app.get('/api/mission/status', (req: Request, res: Response) => {
   // A completed mission is no longer active. Resolve the caller's run explicitly so
   // terminal status cannot be confused with another mission or an external stop.
   const mission = resolveMissionStatus(cmd.mission, req.query.missionId);
-  const findings = cmd.vault.getAllFindings();
+  const findings = cmd.vault.getAllFindings().map(reportView);
   const allOperators = cmd.cell.getAllOperators().map(op => op.getSummary());
 
   res.json({
@@ -6705,10 +7127,28 @@ app.get('/api/mission/status', (req: Request, res: Response) => {
     findings: findings.map(f => ({
       id: f.id,
       title: f.title,
+      description: f.description,
+      remediation: f.remediation,
+      cvss: f.cvss,
+      cve: f.cve,
+      cwe: f.cwe,
       severity: f.severity,
+      assertedSeverity: f.assertedSeverity,
+      targetId: f.targetId,
+      target: cmd.targetEnv.getTarget(f.targetId)?.address || 'Unresolved target',
       phase: f.phase,
       operatorId: f.operatorId,
       discoveredAt: f.discoveredAt,
+      provenance: f.verifyGate?.provenance || 'none',
+      verifyGate: f.verifyGate ? {
+        passed: f.verifyGate.passed,
+        provenance: f.verifyGate.provenance,
+        reasons: f.verifyGate.reasons,
+      } : null,
+      evidenceCount: Array.isArray(f.evidence) ? f.evidence.length : 0,
+      toolName: f.toolName,
+      reviewStatus: f.reviewStatus,
+      reviewReason: f.reviewReason,
     })),
   });
 });
@@ -6936,19 +7376,44 @@ app.post('/api/operators/:id/task', async (req: Request, res: Response): Promise
 /**
  * GET /api/mission/findings — Get all findings from the current mission
  */
-app.get('/api/mission/findings', (_req: Request, res: Response) => {
+app.get('/api/mission/findings', (req: Request, res: Response) => {
   const cmd = getTempestCommand();
   if (!cmd) {
     res.json({ findings: [] });
     return;
   }
 
+  const findings = cmd.vault.getAllFindings().map(f => ({
+    ...f,
+    target: cmd.targetEnv.getTarget(f.targetId)?.address || 'Unresolved target',
+  }));
+  const credentials = cmd.cell.getAllCredentials().map(redactCredential);
+  const format = resolveFindingsExportFormat(req.query.format);
+  if (!format) {
+    res.status(400).json({
+      error: 'Unsupported format. Use one of: json, jsonl, csv, markdown',
+    });
+    return;
+  }
+
+  if (format !== 'json') {
+    const rendered = renderFindingsExport(findings, format);
+    const shouldDownload = ['1', 'true', 'yes'].includes(String(req.query.download ?? '').toLowerCase());
+    if (shouldDownload) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      res.setHeader('Content-Disposition', `attachment; filename="t3mp3st-findings-${stamp}.${rendered.extension}"`);
+    }
+    res.type(rendered.contentType);
+    res.send(rendered.body);
+    return;
+  }
+
   res.json({
-    findings: cmd.vault.getAllFindings(),
+    findings: findings.map(reportView),
     // Redact: never return raw harvested secrets over the API (only metadata + a
     // secretCaptured flag). Loopback-only mitigates, but a security tool must not dump
     // secrets in its own responses (external-audit P0).
-    credentials: cmd.cell.getAllCredentials().map(redactCredential),
+    credentials,
   });
 });
 

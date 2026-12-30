@@ -26,6 +26,8 @@ From an existing checkout:
 npm install
 ```
 
+Android + Termux path: see [Termux Quickstart](TERMUX.md) and run `npm run termux:setup` from the repo root.
+
 ## Configure A Model
 
 You can run with a hosted provider key or a local model.
@@ -85,7 +87,24 @@ Open:
 http://127.0.0.1:3333/ui/
 ```
 
+Tip: on mobile browsers, install `/ui/` as a PWA for a full-screen app shell and offline UI caching.
+
 The server binds to `127.0.0.1` by default. Do not expose it to a network unless you understand the command-execution and browser-origin risk. If you intentionally bind elsewhere with `T3MP3ST_HOST`, put it behind your own access control.
+
+### Run Kali+ tools from the War Room
+
+The Cybench tools image is not enabled by a normal `npm run server`. In WSL, from the T3MP3ST repo, start the server with the image you loaded into Podman:
+
+```bash
+mkdir -p data/war-room-artifacts
+npm run server:kali
+```
+
+If the configured image or a binary is unavailable, tool calls fail visibly; they never fall back to host executables. Set the environment variables explicitly if you need a different image tag or runtime.
+
+Keep that server process running and open the War Room. After the mission's target receipt is accepted, **ENGAGE automatically runs `httpx` and `nmap` from the configured image against each declared target** and shows their actual output and parsed observations; this does not depend on the model choosing to call a tool. Other executable Arsenal cards can still be run with **RUN LIVE**. Each adapter uses bounded arguments inside the image when its binary is present; the terminal shows stdout/stderr, parsed findings, duration, and execution source. Tools absent from the executable adapter catalog remain planning-only and return an explicit message instead of sample output. Manual **RUN LIVE** requests for other external-target tools create a target/path-specific receipt; approve it in **Receipts**, then click **RUN LIVE** again for the same tool and target. Web tools require a full `http://` or `https://` URL.
+
+Local-file adapters (for example Semgrep, Trivy, Gitleaks, and Radare2) accept only paths under `data/war-room-artifacts`; put artifacts there first. The directory is mounted read-only into the tools container, and its receipt is bound to that exact artifact path. Tool reports are read back from the run and temporary report workspaces are cleaned up. The image is invoked one container per adapter call and is not a persistent interactive Kali shell. Some credential-tier tools (such as John and Hashcat) remain behind the separate capability-approval gate. Restart the server without these environment variables to return to the normal host-only configuration.
 
 If you need outbound test traffic to use a SOCKS5 proxy, configure it with `TEMPEST_PROXY_URL` or through the War Room settings. The expected form is:
 

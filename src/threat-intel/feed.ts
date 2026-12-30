@@ -70,7 +70,7 @@ export class MemoryFeedCache implements FeedCache {
 }
 
 export interface ThreatFeedClientOptions {
-  fetch?: typeof fetch;
+  fetch?: (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => ReturnType<typeof fetch>;
   cache?: FeedCache;
   now?: () => Date;
   timeoutMs?: number;
@@ -164,7 +164,7 @@ export function normalizeEpss(payload: unknown, sourceUrl: string, retrievedAt: 
 }
 
 export class ThreatFeedClient {
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl: NonNullable<ThreatFeedClientOptions['fetch']>;
   private readonly cache: FeedCache;
   private readonly now: () => Date;
   private readonly timeoutMs: number;

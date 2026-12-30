@@ -80,7 +80,7 @@ Tool requests should be scoped to authorized targets. External binary availabili
 | `GET` | `/api/mission/status` | Current mission status |
 | `GET` | `/api/mission/report` | Current mission report |
 | `GET` | `/api/mission/:id/report` | Report for a mission ID |
-| `GET` | `/api/mission/findings` | Findings for the active mission |
+| `GET` | `/api/mission/findings` | Findings for the active mission (`?format=json|jsonl|csv|markdown`, optional `download=1`) |
 | `POST` | `/api/mission-drafts` | Create a mission draft |
 | `GET` | `/api/mission-drafts` | List mission drafts |
 | `GET` | `/api/mission-drafts/:id` | Read a mission draft |

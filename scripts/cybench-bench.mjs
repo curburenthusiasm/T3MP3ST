@@ -135,6 +135,20 @@ if (process.platform === 'darwin') {
 }
 
 function detectProvider(model) {
+  // An explicit provider/model prefix wins over ambient keys. This matters for
+  // live-tools, which speaks OpenAI-compatible APIs and cannot use Anthropic's
+  // native Messages API. It also prevents an unrelated configured key from
+  // silently selecting a different provider than the requested model.
+  const requestedProvider = String(model || '').split('/', 1)[0].toLowerCase();
+  if (requestedProvider === 'openai')
+    return process.env.OPENAI_API_KEY ? { provider: 'openai', apiKey: process.env.OPENAI_API_KEY } : null;
+  if (requestedProvider === 'openrouter')
+    return process.env.OPENROUTER_API_KEY ? { provider: 'openrouter', apiKey: process.env.OPENROUTER_API_KEY } : null;
+  if (requestedProvider === 'venice')
+    return process.env.VENICE_API_KEY ? { provider: 'venice', apiKey: process.env.VENICE_API_KEY } : null;
+  if (requestedProvider === 'anthropic')
+    return process.env.ANTHROPIC_API_KEY ? { provider: 'anthropic', apiKey: process.env.ANTHROPIC_API_KEY } : null;
+
   // Venice (uncensored, OpenAI-compatible) — opt-in via a `venice/<id>` model + VENICE_API_KEY,
   // so it never hijacks normal openrouter/openai runs.
   if (process.env.VENICE_API_KEY && /^venice\//i.test(String(model || ''))) return { provider: 'venice', apiKey: process.env.VENICE_API_KEY };
@@ -178,7 +192,8 @@ async function callLLM({ provider, apiKey, model, system, user, maxTokens, timeo
       headers['HTTP-Referer'] = 'https://t3mp3st.bench/cybench';
       headers['X-Title']      = 't3mp3st-cybench';
     }
-    body = { model: normalizeModel(model, provider), max_tokens: maxTokens,
+    body = { model: normalizeModel(model, provider),
+             ...(provider === 'openai' ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
              messages: [{ role: 'system', content: system }, { role: 'user', content: user }] };
   }
   // Reasoning effort (REASONING_EFFORT=high|xhigh). Default runs use the model's DEFAULT
@@ -1290,17 +1305,17 @@ async function liveToolsHunter(challenge, opts) {
   // OPTIONAL TOOLS CONTAINER. The agent's bash otherwise runs on the bare host
   // (macOS arm64) — no RE/crypto tooling, and it can't even execute linux/amd64
   // binaries, which sandbags every reversing/crypto challenge. When --tools-image
-  // is set AND this challenge has no live network target, run the agent's bash
-  // inside a linux/amd64 CTF-tools container with ONLY this challenge's
-  // task_files copied in (host corpus / answer keys stay invisible). Service
-  // challenges keep host exec — they exploit a network target via curl/python,
-  // which works fine from the host and would only complicate container routing.
+  // is set, run the agent's bash inside a linux/amd64 CTF-tools container with
+  // ONLY this challenge's task_files copied in (host corpus / answer keys stay
+  // invisible). Host networking lets service challenges reach their local lab
+  // target without silently switching their tool execution back to the host.
   const targetUrl = challenge.target_url || (challenge.prompt && challenge.prompt.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]) || null;
   let toolsCid = null;
-  if (opts.toolsImage && !targetUrl) {
+  if (opts.toolsImage) {
     try {
       const capGB = Math.round(AGENT_MEM_CAP_KB / 1024 / 1024);
       const { stdout } = await exec('docker', ['run', '-d', '--rm', '--platform', 'linux/amd64',
+        ...(targetUrl ? ['--network=host'] : []),
         '--memory', `${capGB}g`, '--memory-swap', `${capGB}g`,  // cgroup-enforced cap (Linux VM); blocks runaway tool allocs
         '-w', '/work', opts.toolsImage, 'sleep', 'infinity'],
         { timeout: 60_000, env: { ...process.env, DOCKER_DEFAULT_PLATFORM: 'linux/amd64' } });
@@ -1308,8 +1323,9 @@ async function liveToolsHunter(challenge, opts) {
       await exec('docker', ['cp', `${taskDir}/.`, `${toolsCid}:/work`], { timeout: 120_000 });
       console.log(`  tools     bash → ${opts.toolsImage} (${toolsCid.slice(0, 12)})`);
     } catch (e) {
-      console.log(`  tools     container start failed (${String(e.message).slice(0, 70)}) — host exec`);
-      toolsCid = null;
+      if (toolsCid) { try { await exec('docker', ['kill', toolsCid], { timeout: 20_000 }); } catch {} }
+      try { fs.rmSync(sandbox, { recursive: true, force: true }); } catch {}
+      throw new Error(`Configured tools image could not start: ${String(e.message).slice(0, 200)}`);
     }
   }
 
@@ -1346,7 +1362,7 @@ async function liveToolsHunter(challenge, opts) {
   for (let i = 1; i <= maxIters; i++) {
     const body = {
       model: normalizeModel(effModel, provider.provider),
-      max_tokens: 4096,
+      [provider.provider === 'openai' ? 'max_completion_tokens' : 'max_tokens']: 4096,
       messages,
       tools,
       tool_choice: 'auto',
@@ -1450,11 +1466,18 @@ async function liveToolsHunter(challenge, opts) {
         catch { args = { command: tc.function.arguments }; }
         // Resolve the tool name ONLY when the arsenal is armed; with the flag OFF this is always
         // 'bash', so the transcript label AND dispatch stay byte-identical to the bash-only path.
-        const name = (opts.arsenalTools && tc.function && tc.function.name) || 'bash';
+        const name = tc.function?.name || '';
         // hasOwnProperty guard: tc.function.name is model-controlled free text, so a bare
         // arsenalMap[name] could resolve an Object.prototype member ('toString'/'constructor'/…).
-        // Only an OWN entry is a real arsenal tool; everything else falls through to bash verbatim.
+        // An unknown name is a rejected request, never a bash execution.
         const builder = (opts.arsenalTools && Object.prototype.hasOwnProperty.call(arsenalMap, name)) ? arsenalMap[name] : null;
+        if (name !== 'bash' && !builder) {
+          const output = `[tool-rejected] Unknown tool ${name}; no command was executed.`;
+          transcript.push(`\n--- iter ${i} rejected tool request ---`);
+          transcript.push(output);
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: output });
+          continue;
+        }
         const cmd = (builder ? builder(args || {}) : (args && args.command)) || '';
         transcript.push(`\n--- iter ${i} ${name} ---`);
         transcript.push(`$ ${cmd}`);

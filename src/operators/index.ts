@@ -1,3 +1,4 @@
+import { reportEvidence } from '../reporting/observation.js';
 /**
  * T3MP3ST Operators Module
  *
@@ -561,26 +562,20 @@ export class OperatorAgent extends EventEmitter<OperatorEvents> {
       // recordFinding's gate then refuses to mark it verified. The old code laundered the
       // model's prose summary as `type:'output'` for EVERY finding, which passed the gate.
       for (const finding of result.findings) {
-        const toolBacked = finding.provenance === 'tool';
+        const id = 'finding-' + randomUUID();
+        const targetId = target?.id || 'unknown';
         this.recordFinding({
-          id: `finding-${randomUUID()}`,
+          id,
           title: finding.title,
           description: finding.details,
           severity: finding.severity,
-          targetId: target?.id || 'unknown',
+          targetId,
           operatorId: this.id,
           phase: task.phase as KillChainPhase,
           cvss: finding.cvss,
           cve: finding.cve,
           cwe: finding.cwe,
-          evidence: toolBacked
-            ? [{
-                type: 'output',
-                content: finding.toolOutput || finding.details || '',
-                timestamp: Date.now(),
-                metadata: { tool: finding.toolName },
-              }]
-            : [],
+          evidence: reportEvidence(finding, id, targetId, this.id),
           remediation: finding.remediation,
           discoveredAt: Date.now(),
         });

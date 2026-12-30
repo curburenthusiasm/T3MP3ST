@@ -251,15 +251,18 @@ function installBypassFetchWrapper(): void {
     input: Parameters<typeof undiciFetch>[0],
     init?: Parameters<typeof undiciFetch>[1],
   ) => ReturnType<typeof undiciFetch>;
-  globalThis.fetch = ((input: Parameters<typeof undiciFetch>[0], init?: Parameters<typeof undiciFetch>[1]) => {
+  const bypassFetch = (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]) => {
     try {
-      const url = typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL((input as Request).url);
+      const url = typeof input === 'string' ? new URL(input) : 'url' in input ? new URL(input.url) : new URL(input.href);
       if (isLoopbackHost(url.hostname)) {
-        return undiciFetch(input, { ...init, dispatcher: directDispatcher });
+        return directFetch(input as unknown as Parameters<typeof undiciFetch>[0], init as Parameters<typeof undiciFetch>[1]);
       }
     } catch { /* non-URL input — fall through */ }
-    return typedFetch(input, init);
-  }) as typeof globalThis.fetch;
+    return typedFetch(input as Parameters<typeof undiciFetch>[0], init as Parameters<typeof undiciFetch>[1]);
+  };
+  // undici and Bun's DOM typings disagree on Response.headers extras; Node's
+  // runtime response is compatible, and the wrapper preserves preconnect.
+  globalThis.fetch = Object.assign(bypassFetch, { preconnect: globalThis.fetch.preconnect }) as unknown as typeof globalThis.fetch;
 }
 
 export function getProxyStatus(): ProxyStatus {

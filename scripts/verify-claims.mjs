@@ -165,18 +165,23 @@ check('VERIFY gate implemented', /VERIFY gate|never appeared in tool output/.tes
 check('REFLECT gate implemented', /REFLECT gate/.test(bench), 'forced mid-run pivot');
 
 // ── CLAIM 4: capability breadth ─────────────────────────────────────────────
-console.log('\nCLAIM 4 — capability: 111 tools, 8-operator kill-chain');
+console.log('\nCLAIM 4 — capability: 129 registered tool entries, 8-operator kill-chain');
 // DISTINCT tools = external-binary adapters (catalog.ts TOOL_ADAPTERS id:) + custom
 // built-in/external tools (index.ts top-level name:). NOT a name:/id: regex count
 // (that double-counts each tool's id+name AND every parameter name).
 const catalogSrc = fs.existsSync(R('src/arsenal/catalog.ts')) ? fs.readFileSync(R('src/arsenal/catalog.ts'), 'utf8') : '';
 const indexSrc = fs.existsSync(R('src/arsenal/index.ts')) ? fs.readFileSync(R('src/arsenal/index.ts'), 'utf8') : '';
 const adapters = (catalogSrc.match(/^\s{4}id: '/gm) || []).length;
-const builtinTools = (indexSrc.match(/^    name: '/gm) || []).length;
-const tools = adapters + builtinTools;
+const builtinSection = indexSrc.split('export const BUILTIN_TOOLS: CustomTool[] = [')[1]?.split('export const EXTERNAL_TOOLS: CustomTool[] = [')[0] || '';
+const externalSection = indexSrc.split('export const EXTERNAL_TOOLS: CustomTool[] = [')[1] || '';
+const inlineBuiltins = (builtinSection.match(/^    name: '/gm) || []).length;
+const importedBuiltins = (builtinSection.split('  // RECONNAISSANCE TOOLS')[0].match(/^  [A-Za-z][A-Za-z0-9]*Tool,$/gm) || []).length;
+const builtinTools = inlineBuiltins + importedBuiltins;
+const externalTools = (externalSection.match(/^    name: '/gm) || []).length;
+const tools = adapters + builtinTools + externalTools;
 const ops = fs.existsSync(R('src/operators/index.ts'))
   ? (fs.readFileSync(R('src/operators/index.ts'), 'utf8').match(/name: '[^']*(Operator|Scanner|Specialist|Coordinator|Analyst)'/g) || []).length : 0;
-check('arsenal tool count ≥ 80 (adapters + built-ins)', tools >= 80, `${tools} tools (${adapters} adapters + ${builtinTools} built-in)`);
+check('arsenal registered entry count = 129', tools === 129, `${tools} entries (${adapters} adapters + ${builtinTools} built-in + ${externalTools} external)`);
 check('kill-chain operators ≥ 8 (recon→exfil→persistence)', ops >= 8, `${ops} operators`);
 
 // ── CLAIM 5: CVE-Zero — real post-cutoff CVE discovery ──────────────────────

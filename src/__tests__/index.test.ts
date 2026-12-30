@@ -428,7 +428,11 @@ describe('Wedged-dispatch timeout backstop', () => {
   it('a wedged mission stalls instead of advancing after required recon dispatches time out', async () => {
     // Tiny backstop so the test is fast and deterministic.
     const prev = process.env.T3MP3ST_TASK_TIMEOUT_MS;
+    const prevSkip = process.env.TEMPEST_SKIP_FAILED_TASKS;
+    const prevSkipAlias = process.env.T3MP3ST_SKIP_FAILED_TASKS;
     process.env.T3MP3ST_TASK_TIMEOUT_MS = '30';
+    delete process.env.TEMPEST_SKIP_FAILED_TASKS;
+    delete process.env.T3MP3ST_SKIP_FAILED_TASKS;
     try {
       // Re-import with the env override in place so resolveTaskTimeoutMs() reads it.
       const mod = await import('../index.js');
@@ -441,6 +445,14 @@ describe('Wedged-dispatch timeout backstop', () => {
       command.targetEnv.addTarget({ name: 'example.com', address: 'example.com', type: 'web_application', zone: 'external' });
       const op = command.spawnOperator('Recon-Wedge', 'recon');
       op.attachArsenal(command.arsenal, makeWedgingLoop());
+      // The command auto-scales recon to three operators. Wedge those too, or
+      // their successful mock responses can advance the phase before timeout.
+      const spawnOperator = command.spawnOperator.bind(command);
+      command.spawnOperator = ((callsign, archetype) => {
+        const spawned = spawnOperator(callsign, archetype);
+        spawned.attachArsenal(command.arsenal, makeWedgingLoop());
+        return spawned;
+      }) as typeof command.spawnOperator;
 
       let phaseAdvanced = false;
       command.on('mission:phase_changed', () => { phaseAdvanced = true; });
@@ -469,6 +481,10 @@ describe('Wedged-dispatch timeout backstop', () => {
     } finally {
       if (prev === undefined) delete process.env.T3MP3ST_TASK_TIMEOUT_MS;
       else process.env.T3MP3ST_TASK_TIMEOUT_MS = prev;
+      if (prevSkip === undefined) delete process.env.TEMPEST_SKIP_FAILED_TASKS;
+      else process.env.TEMPEST_SKIP_FAILED_TASKS = prevSkip;
+      if (prevSkipAlias === undefined) delete process.env.T3MP3ST_SKIP_FAILED_TASKS;
+      else process.env.T3MP3ST_SKIP_FAILED_TASKS = prevSkipAlias;
     }
   }, 15000);
 

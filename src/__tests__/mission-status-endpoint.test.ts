@@ -5,6 +5,7 @@ const ts: typeof import('typescript') = createRequire(import.meta.url)('typescri
 import { expect, it, vi } from 'vitest';
 import { MissionControl } from '../mission/index.js';
 import { resolveMissionLaunchConfig, resolveMissionStatus } from '../mission/http-lifecycle.js';
+import { reportView } from '../reporting/observation.js';
 
 it('returns the requested completed mission after active identity clears, without selecting unrelated history', () => {
   const source = readFileSync('src/server.ts', 'utf8');
@@ -18,7 +19,7 @@ it('returns the requested completed mission after active identity clears, withou
   const current = mission.createMission({ name: 'current', description: '', objectives: [] });
   mission.startMission(current.id);
   const cmd = { mission, getStatus: () => ({ running: !!mission.getActiveMission() }), vault: { getAllFindings: () => [] }, cell: { getAllOperators: () => [] } };
-  vm.runInNewContext(ts.transpileModule(route, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, { app, getTempestCommand: () => cmd, resolveMissionStatus });
+  vm.runInNewContext(ts.transpileModule(route, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, { app, getTempestCommand: () => cmd, resolveMissionStatus, reportView });
   const handler = app.get.mock.calls[0][1];
   const response = { json: vi.fn() };
   handler({ query: { missionId: current.id } }, response);

@@ -18,7 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # ── apt: reverse/crypto/pwn + web/recon + osint, plus build deps for the pip layer ──
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl wget git unzip ruby-full build-essential pkg-config \
+      ca-certificates curl wget git unzip ruby-full build-essential cmake pkg-config \
       python3 python3-pip python3-venv golang-go \
       # reverse / forensics / pwn  (check-tools-image.sh: radare2 gdb objdump upx)
       radare2 gdb binutils upx-ucl file binwalk foremost exiftool yara steghide xxd \
@@ -26,9 +26,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       john hashcat openssl \
       # web exploitation / recon (the ones Kali ships in apt)
       nmap nikto sqlmap gobuster ffuf feroxbuster hydra whois dnsutils \
+      # local scan data and password-audit corpus (not live credential spray defaults)
+      dirb wordlists trivy gitleaks \
       # fpylll/pwntools native build deps
       libgmp-dev libmpfr-dev libmpc-dev libfplll-dev libssl-dev \
  && rm -rf /var/lib/apt/lists/*
+
+# Kali ships RockYou compressed; the receipt-gated hashcat adapter expects the plain-text path.
+RUN test -s /usr/share/wordlists/rockyou.txt.gz \
+ && gzip -d /usr/share/wordlists/rockyou.txt.gz \
+ && test -s /usr/share/wordlists/rockyou.txt \
+ && test -s /usr/share/wordlists/dirb/common.txt
 
 # ── pip: the RE/crypto/pwn python stack (check-tools-image.sh validates these) + SAST ──
 # fpylll needs cysignals (+ cython) present at BUILD time, or `import fpylll` fails at runtime
@@ -43,7 +51,7 @@ RUN pip3 install --no-cache-dir \
 # silently → both ended up MISSING. Fix: pipx gives each its OWN isolated venv (no cross-conflict),
 # with binaries on PATH via PIPX_BIN_DIR. Install INDEPENDENTLY so slither (reliable) lands even if
 # mythril (notoriously version-pinned) fails — and the layer stays tolerant (never aborts the image).
-RUN pip3 install --no-cache-dir pipx \
+RUN pip3 install --no-cache-dir --ignore-installed packaging 'click~=8.4.2' pipx \
  && export PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin \
  && (pipx install slither-analyzer || echo "WARN: slither pipx install failed") \
  && (pipx install mythril          || echo "WARN: mythril pipx install failed")

@@ -165,7 +165,7 @@ const DEFAULT_SETTINGS: TempestSettings = {
 
   openai: {
     baseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-4-turbo-preview',
+    defaultModel: 'gpt-6-luna',
   },
 
   xai: {
@@ -477,6 +477,14 @@ export const AVAILABLE_MODELS: Record<LLMProvider, ModelInfo[]> = {
     },
   ],
   openai: [
+    {
+      id: 'gpt-6-luna',
+      name: 'GPT-6 Luna',
+      provider: 'OpenAI',
+      contextWindow: 400000,
+      maxOutput: 8192,
+      capabilities: ['reasoning', 'code', 'analysis', 'fast', 'tools'],
+    },
     {
       id: 'gpt-4-turbo-preview',
       name: 'GPT-4 Turbo',

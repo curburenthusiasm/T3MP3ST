@@ -159,7 +159,7 @@ describe('parseToolOutput — honesty contract (never fabricate, never throw)', 
 
   it('exposes exactly the wired parser ids', () => {
     expect([...PARSED_TOOL_IDS].sort()).toEqual(
-      ['arjun', 'dalfox', 'feroxbuster', 'ffuf', 'garak', 'gitleaks', 'grype', 'httpx', 'katana', 'nuclei', 'semgrep', 'sqlmap', 'trivy', 'trufflehog', 'wafw00f', 'wpscan'],
+      ['arjun', 'dalfox', 'feroxbuster', 'ffuf', 'garak', 'gitleaks', 'grype', 'httpx', 'katana', 'nmap', 'nuclei', 'semgrep', 'sqlmap', 'trivy', 'trufflehog', 'wafw00f', 'wpscan'],
     );
   });
 

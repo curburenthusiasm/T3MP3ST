@@ -422,13 +422,15 @@ export class TempestCommand extends EventEmitter<CommandEvents> {
     });
     this.arsenal.setApprovalController(this.approval);
 
-    // Phase-1 (OPT-IN): arm the specialist arsenal. Gated behind T3MP3ST_FULL_ARSENAL so the honest
-    // bash-only benchmark baseline (built-ins only) stays uncontaminated — a full-power / pack hunt
-    // sets it. The generic factory NEVER mints catalog_only/import_only adapters; the post-ex drivers
-    // (metasploit/hydra) are hand-written and each carries a riskTier so the approval gate above fences
-    // them. The egress scope gate in Arsenal.execute() still fences every target; the in-handler
-    // scopeOk here is a second belt-and-braces check on the resolved per-adapter target.
-    if (/^(1|true|on)$/i.test(process.env.T3MP3ST_FULL_ARSENAL ?? '')) {
+    // A configured Kali+ image arms a small, bounded live-recon core for Engage by default.
+    // Otherwise the general specialist arsenal stays opt-in so the bash-only benchmark baseline is
+    // not contaminated. T3MP3ST_FULL_ARSENAL still opts into the complete mintable adapter catalog.
+    // The generic factory NEVER mints catalog_only/import_only adapters; post-ex drivers (metasploit,
+    // hydra) remain opt-in and carry the approval tiers below. Every live call still passes through
+    // Arsenal.execute()'s target-scope and risk gates, plus the adapter's in-handler scope check.
+    const fullArsenalEnabled = /^(1|true|on)$/i.test(process.env.T3MP3ST_FULL_ARSENAL ?? '');
+    const kaliImageConfigured = Boolean(process.env.T3MP3ST_TOOLS_IMAGE?.trim());
+    if (fullArsenalEnabled || kaliImageConfigured) {
       const deps = {
         runSubprocess,
         isToolAvailable,
@@ -439,8 +441,17 @@ export class TempestCommand extends EventEmitter<CommandEvents> {
         readToolReport: readPrivateToolReport,
       };
       const existing = new Set(this.arsenal.getAllTools().map((t) => t.name));
-      this.arsenal.registerMany(buildAdapterTools(TOOL_ADAPTERS, deps, existing));
-      this.arsenal.registerMany(buildPostExTools(deps)); // metasploit_module (dangerous) + hydra_bruteforce (credential)
+      // Engage deterministically runs these two Kali+ reconnaissance adapters after the mission
+      // receipt is accepted. Other catalog tools remain callable only when the operator enables the
+      // full arsenal; no intrusive/credential tool is implicitly added by image configuration.
+      const engageReconIds = new Set(['httpx', 'nmap']);
+      const adapters = fullArsenalEnabled
+        ? TOOL_ADAPTERS
+        : TOOL_ADAPTERS.filter((adapter) => engageReconIds.has(adapter.id));
+      this.arsenal.registerMany(buildAdapterTools(adapters, deps, existing));
+      if (fullArsenalEnabled) {
+        this.arsenal.registerMany(buildPostExTools(deps)); // metasploit_module (dangerous) + hydra_bruteforce (credential)
+      }
     }
 
     // Advanced modules
@@ -1010,11 +1021,19 @@ export class TempestCommand extends EventEmitter<CommandEvents> {
       );
       if (failedCurrentPhase.length > 0) {
         const firstError = failedCurrentPhase[0].result?.error;
-        this.stallReason = `stalled in ${mission.currentPhase}: ${failedCurrentPhase.length} required task(s) failed` +
+        const stallMsg = `${mission.currentPhase}: ${failedCurrentPhase.length} task(s) failed` +
           (firstError ? ` — ${firstError}` : '');
-        this.paused = true;
-        this.emit('command:paused');
-        return;
+        // When TEMPEST_SKIP_FAILED_TASKS is set, log the failure but advance
+        // instead of stalling. This keeps the mission moving on slow/flaky backends.
+        if (process.env.TEMPEST_SKIP_FAILED_TASKS === '1' || process.env.T3MP3ST_SKIP_FAILED_TASKS === '1') {
+          this.emit('command:warning', `Skipping failed tasks in ${stallMsg}`);
+          // Fall through to phase advancement below
+        } else {
+          this.stallReason = `stalled in ${stallMsg}`;
+          this.paused = true;
+          this.emit('command:paused');
+          return;
+        }
       }
 
       const phaseIndex = mission.phases.indexOf(mission.currentPhase);
@@ -1244,7 +1263,13 @@ export class TempestCommand extends EventEmitter<CommandEvents> {
    * so all events stream to the web UI in real-time.
    */
   public connectBroadcast(broadcast: (event: string, data: Record<string, unknown>) => void): void {
-    this.on('finding:discovered', (data) => broadcast('finding', data));
+    this.on('finding:discovered', (data) => {
+      const target = this.targetEnv.getTarget(data.finding.targetId);
+      broadcast('finding', {
+        ...data,
+        finding: { ...data.finding, target: target?.address || 'Unresolved target' },
+      });
+    });
     this.on('operator:spawned', (data) => broadcast('operator:spawned', data));
     this.on('operator:burned', (data) => broadcast('operator:burned', data));
     this.on('credential:harvested', (data) => broadcast('credential', data));

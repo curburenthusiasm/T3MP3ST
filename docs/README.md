@@ -7,6 +7,7 @@ Start here when you want to install, run, integrate, or contribute to T3MP3ST.
 | Doc | Use it for |
 |---|---|
 | [Getting Started](GETTING_STARTED.md) | Install, first launch, first safe mission, updates, and troubleshooting |
+| [Termux Quickstart](TERMUX.md) | Android + Termux install path and mobile operational notes |
 | [Scope and Authorization](SCOPE_AND_AUTHORIZATION.md) | Rules of engagement, target receipts, and evidence requirements |
 | [Target Headers](TARGET_HEADERS.md) | Supplying auth headers for an explicitly authorized target origin |
 | [Authenticated Workflow Boundaries](AUTHENTICATED_WORKFLOWS.md) | Current authenticated-request support and the approval boundary for future interactive workflows |

@@ -14,6 +14,7 @@ import type {
   Vulnerability,
 } from '../types/index.js';
 import { gateLiveFinding } from './gate.js';
+import { reportView } from '../reporting/observation.js';
 
 // =============================================================================
 // CREDENTIAL REDACTION — secrets NEVER leave the process in an API/LLM output
@@ -361,7 +362,7 @@ export class EvidenceVault extends EventEmitter<EvidenceVaultEvents> {
    * Export findings to JSON
    */
   exportFindings(): string {
-    return JSON.stringify(this.getAllFindings(), null, 2);
+    return JSON.stringify(this.getAllFindings().map(reportView), null, 2);
   }
 
   /**

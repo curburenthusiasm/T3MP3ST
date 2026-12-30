@@ -7,9 +7,10 @@
 import { EventEmitter } from 'eventemitter3';
 import { randomUUID } from 'crypto';
 import { execFile } from 'child_process';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'util';
 import * as net from 'net';
 import * as dns from 'dns';
@@ -23,8 +24,10 @@ import { jsAnalyzeTool } from './js-analyze.js';
 import { kevCheckTool } from './kev.js';
 import { binarySinkScanTool } from './binary.js';
 import { r2AnalyzeTool } from './r2-analyze.js';
+import { inspectToolContainer, runToolInContainer, type ToolContainerMount } from './container-runtime.js';
 
 const execFileAsync = promisify(execFile);
+const moduleDir = dirname(fileURLToPath(import.meta.url));
 import type {
   CustomTool,
   ToolContext,
@@ -44,8 +47,15 @@ const dnsResolveNs = promisify(dns.resolveNs);
 const dnsReverse = promisify(dns.reverse);
 const dnsResolveCname = promisify(dns.resolveCname);
 
-import { CVE_DATABASE } from '../stubs/index.js';
-import type { CVEEntry } from '../stubs/index.js';
+async function readLocalWordlist(relativePath: string): Promise<string[]> {
+  const dataRoot = process.env.T3MP3ST_DATA_DIR || join(moduleDir, '..', '..', 'data');
+  const file = join(dataRoot, 'wordlists', 'web-content', relativePath);
+  const body = await readFile(file, 'utf8');
+  const entries = body.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (entries.length === 0) throw new Error(`wordlist is empty: ${file}`);
+  return entries;
+}
+
 
 // =============================================================================
 // PORT SCANNING UTILITY
@@ -964,7 +974,7 @@ export const BUILTIN_TOOLS: CustomTool[] = [
     category: 'web',
     parameters: [
       { name: 'url', type: 'string', description: 'Base URL to scan', required: true },
-      { name: 'wordlist', type: 'string', description: 'Wordlist type: common, admin, api, files', required: false, default: 'common' },
+      { name: 'wordlist', type: 'string', description: 'Wordlist: common, admin, api, files, api-seclists, seclists-common, seclists-large', required: false, default: 'common' },
       { name: 'timeout', type: 'number', description: 'Timeout per request in ms', required: false, default: 5000 },
     ],
     handler: async (context) => {
@@ -979,7 +989,23 @@ export const BUILTIN_TOOLS: CustomTool[] = [
         files: ['backup.zip', 'backup.tar.gz', 'db.sql', 'database.sql', 'dump.sql', '.git/HEAD', '.svn/entries', 'composer.json', 'package.json', '.DS_Store', 'Thumbs.db', 'debug.log', 'error.log'],
       };
 
-      const words = wordlists[wordlistType] || wordlists.common;
+      const localLists: Record<string, string> = {
+        'api-seclists': 'common-api-endpoints-mazen160.txt',
+        'seclists-common': 'common.txt',
+        'seclists-large': 'raft-large-directories.txt',
+      };
+      let words = wordlists[wordlistType];
+      if (!words && localLists[wordlistType]) {
+        try {
+          words = await readLocalWordlist(localLists[wordlistType]);
+        } catch {
+          return {
+            success: false,
+            error: `Selected ${wordlistType} list is unavailable in the local data pack. Expected data/wordlists/web-content/${localLists[wordlistType]} (or T3MP3ST_DATA_DIR/wordlists/web-content/${localLists[wordlistType]}).`,
+          };
+        }
+      }
+      words ||= wordlists.common;
       const found: { path: string; status: number; size?: number }[] = [];
       const interesting = [200, 201, 301, 302, 307, 308, 401, 403];
 
@@ -3132,18 +3158,26 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
   // =============================================================================
   {
     name: 'cve_lookup',
-    description: 'Look up CVEs by ID or keyword — live NVD (CVSS/vector/published) + EPSS exploit probability, local DB fallback',
+    description: 'Look up a CVE by ID using live NVD (CVSS/vector/published) + EPSS exploit probability; no bundled sample-data fallback',
     category: 'util',
     parameters: [
-      { name: 'query', type: 'string', description: 'CVE ID (e.g. CVE-2024-4577) or keyword (e.g. log4j)', required: true },
+      { name: 'query', type: 'string', description: 'Full CVE ID (e.g. CVE-2024-4577); live NVD and EPSS sources are queried.', required: true },
     ],
     handler: async (context) => {
       const query = (context.parameters.query as string).trim();
       const q = query.toLowerCase();
       const cveIdMatch = /^CVE-\d{4}-\d{4,}$/i.exec(q);
 
+      // Live lookups only: do not turn bundled/demo CVE entries into current intelligence.
+      if (!cveIdMatch) {
+        return {
+          success: false,
+          error: 'Enter a full CVE ID (for example CVE-2024-4577). Keyword lookup is unavailable; bundled reference entries are intentionally not reported as live findings.',
+        };
+      }
+
       // ── Live enrichment for a full CVE ID: NVD CVSS + EPSS probability ──
-      if (cveIdMatch) {
+      {
         const cveId = cveIdMatch[0].toUpperCase();
         const parts: string[] = [];
         let cvssBase: number | null = null;
@@ -3174,7 +3208,7 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
               if (pick.cvssData.vectorString) parts.push(`Vector: ${pick.cvssData.vectorString}`);
             }
           }
-        } catch { /* NVD unreachable — fall through to EPSS + local */ }
+        } catch { /* NVD unreachable — try EPSS; never substitute bundled reference data. */ }
 
         try {
           const epss = await targetFetch(`https://api.first.org/data/v1/epss?cve=${cveId}`, { signal: AbortSignal.timeout(10000) });
@@ -3185,7 +3219,7 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
             const ptile = e.percentile ? (parseFloat(e.percentile) * 100).toFixed(1) : '?';
             parts.push(`EPSS exploit probability: ${pct}% (percentile ${ptile})`);
           }
-        } catch { /* EPSS unreachable */ }
+        } catch { /* EPSS unreachable — report unavailable if NVD also had no result. */ }
 
         if (found || parts.length > 0) {
           const risk = cvssBase !== null && cvssBase >= 9.0 ? 'critical'
@@ -3203,34 +3237,11 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
             }],
           };
         }
-        // NVD+EPSS both failed — fall back to local DB
-      }
-
-      const matches: CVEEntry[] = CVE_DATABASE.filter(cve =>
-        cve.id.toLowerCase().includes(q) ||
-        cve.description.toLowerCase().includes(q)
-      );
-
-      if (matches.length === 0) {
         return {
-          success: true,
-          output: `CVE Lookup for "${query}":\nNo matching CVEs found (live NVD/EPSS unavailable or no local match; ${CVE_DATABASE.length} local entries).`,
+          success: false,
+          error: `Live NVD/EPSS lookup returned no data for ${cveId}; no bundled sample result was substituted. Check network access or verify the CVE ID.`,
         };
       }
-
-      const output = matches.map(cve =>
-        `  ${cve.id} (CVSS: ${cve.cvss})\n    ${cve.description}`
-      ).join('\n\n');
-
-      return {
-        success: true,
-        output: `CVE Lookup for "${query}":\nFound ${matches.length} matching CVE(s):\n\n${output}`,
-        findings: matches.filter(m => m.cvss >= 9.0).length > 0 ? [{
-          title: 'Critical CVEs Found',
-          severity: 'critical' as const,
-          details: `Found ${matches.filter(m => m.cvss >= 9.0).length} critical CVEs (CVSS >= 9.0): ${matches.filter(m => m.cvss >= 9.0).map(m => m.id).join(', ')}`,
-        }] : undefined,
-      };
     },
   },
   {
@@ -3354,6 +3365,10 @@ ${issues.length ? `Issues:\n${issues.join('\n')}` : '✓ No obvious issues'}`,
  * Check if a command-line tool is available on the system
  */
 export async function isToolAvailable(command: string): Promise<boolean> {
+  if (process.env.T3MP3ST_TOOLS_IMAGE?.trim()) {
+    const status = await inspectToolContainer([command]);
+    return status.state === 'ready' && Boolean(status.tools[command]);
+  }
   try {
     // Windows has `where.exe`, POSIX has `which` — `which` alone makes every
     // installed tool (e.g. curl.exe) look missing on Windows.
@@ -3371,10 +3386,20 @@ export async function isToolAvailable(command: string): Promise<boolean> {
 export async function runSubprocess(
   command: string,
   args: string[],
-  options?: { timeout?: number; maxOutput?: number }
+  options?: { timeout?: number; maxOutput?: number; mounts?: ToolContainerMount[] }
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const timeout = options?.timeout ?? 60000;
   const maxOutput = options?.maxOutput ?? 1024 * 1024; // 1MB
+
+  // A configured image is an execution boundary, not a preference. Never silently
+  // run the host binary when the image/runtime/probe is missing or broken.
+  if (process.env.T3MP3ST_TOOLS_IMAGE?.trim()) {
+    const status = await inspectToolContainer([command]);
+    if (status.state !== 'ready' || !status.tools[command]) {
+      return { stdout: '', stderr: status.error || `${command} is not present in configured tools image ${status.image}.`, exitCode: 1 };
+    }
+    return runToolInContainer(command, args, { timeout, maxOutput, mounts: options?.mounts });
+  }
 
   try {
     const { stdout, stderr } = await execFileAsync(command, args, {

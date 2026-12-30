@@ -417,7 +417,7 @@ describe('invocation-honesty guard — every mintable adapter is classified, non
   const OPERATOR_DRIVEN = new Set([
     'prowler', 'scoutsuite', 'cloudfox', 'pmapper', 'aws-cli', 'az-cli', 'gcloud-cli',
     'promptfoo', 'foundry-forge', 'foundry-cast', 'openssl', 'afl-fuzz', 'ghidra',
-    'gdb', 'objection', 'drozer',
+    'gdb', 'objection', 'drozer', 'impacket',
   ]);
   // KNOWN DEBT: the positional default is broken/degraded and these SHOULD get a template later.
   // Tracked honestly here rather than hidden — a good follow-up PR shrinks this set.
@@ -433,6 +433,12 @@ describe('invocation-honesty guard — every mintable adapter is classified, non
       .map(a => a.id)
       .filter(id => !classified.some(s => s.has(id)));
     expect(unaccounted, 'these mintable adapters silently fall through to `<binary> <target>`').toEqual([]);
+  });
+
+  it('enum4linux runs a bounded enumeration command for the scoped target', async () => {
+    const deps = makeDeps();
+    await mint('enum4linux', deps).handler(ctx({ target: '127.0.0.1' }));
+    expect(deps.spawns[0]).toEqual(['-a', '127.0.0.1']);
   });
 
   it('the fall-through allow-lists are disjoint and never overlap a templated adapter', () => {

@@ -3,11 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#00ff88">
+    <link rel="manifest" href="manifest.webmanifest">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='28' font-size='28'>⚡</text></svg>">
     <title>T3MP3ST - Command & Control Dashboard</title>
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link href="cve-vault.css" rel="stylesheet">
     <script src="app-shell.js"></script>
+    <script src="pwa-register.js"></script>
     <script>
         // Apply the saved theme before first paint (no flash of default theme).
         try { var _t3mpTheme = localStorage.getItem('t3mp3st_theme'); if (_t3mpTheme && _t3mpTheme !== 'storm') document.documentElement.setAttribute('data-theme', _t3mpTheme); } catch (e) {}
@@ -4334,6 +4337,7 @@
                                 <span class="finding-filter" data-sev="low" onclick="filterFindings('low')" style="font-size: 8px; padding: 2px 6px; background: rgba(255,255,255,0.05); border-radius: 3px; cursor: pointer; color: #0088ff;">LOW</span>
                                 <span class="finding-filter" data-sev="cred" onclick="filterFindings('cred')" style="font-size: 8px; padding: 2px 6px; background: rgba(255,255,255,0.05); border-radius: 3px; cursor: pointer; color: #ffaa00;">CREDS</span>
                                 <span style="color: #333; margin: 0 2px;">|</span>
+                                <button onclick="exportFindingsPrompt()" title="Export Findings" style="font-size: 9px; padding: 2px 8px; background: rgba(255,68,68,0.12); border: 1px solid rgba(255,68,68,0.26); border-radius: 3px; cursor: pointer; color: #ff6b6b;">↓ FINDINGS</button>
                                 <button onclick="exportMissionReport()" title="Export Report" style="font-size: 9px; padding: 2px 8px; background: rgba(var(--brand-rgb),0.1); border: 1px solid rgba(var(--brand-rgb),0.2); border-radius: 3px; cursor: pointer; color: var(--brand);">↓ REPORT</button>
                             </div>
                         </div>
@@ -4504,7 +4508,7 @@
                     <div class="card">
                         <div class="card-header">
                             <h3 class="card-title">🔓 Findings</h3>
-                            <button class="btn btn-sm btn-secondary" onclick="exportFindings()">Export</button>
+                            <button class="btn btn-sm btn-secondary" onclick="exportFindingsPrompt()">Export</button>
                         </div>
                         <div id="findingsGrid">
                             <p style="text-align: center; color: var(--text-muted); padding: 30px;">
@@ -6369,7 +6373,17 @@ tempest.operators.<span class="function">spawn</span>(<span class="string">'scan
                                     finding.severity === 'critical' || finding.severity === 'high' ? 'danger' : 'warning');
                                 addMissionLog?.('warning', `Finding: ${finding.title}`);
                                 // Add to frontend state
-                                addFinding?.({ severity: finding.severity || 'info', title: finding.title, target: finding.targetId || 'unknown' });
+                                const toolName = (finding.evidence || []).find(item => item?.metadata?.tool)?.metadata?.tool || '';
+                                addFinding?.({
+                                    ...finding,
+                                    severity: finding.severity || 'info',
+                                    target: finding.target || finding.targetId || 'unknown',
+                                    phase: finding.phase || 'reconnaissance',
+                                    detail: finding.description || '',
+                                    evidenceCount: Array.isArray(finding.evidence) ? finding.evidence.length : 0,
+                                    toolName,
+                                    provenance: finding.verifyGate?.provenance || 'none',
+                                });
                             }
                         } catch {}
                     });
@@ -7704,6 +7718,59 @@ Correlating findings across agents, identifying patterns, producing actionable i
         let currentArchitecture = null;
         // Single findings store — both the War Room table and the Evidence Vault grid read this array.
         const missionFindings = [];
+        const FINDING_SEVERITY_RANK = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
+        function normalizeMissionFinding(source, id) {
+            source = source || {};
+            const gate = source.verifyGate && typeof source.verifyGate === 'object' ? source.verifyGate : null;
+            const provenance = String((gate && gate.provenance) || source.provenance || 'none').toLowerCase();
+            const isVerified = !!gate && gate.passed === true && gate.provenance === 'tool';
+            const rawSeverity = String(source.severity || 'info').toLowerCase();
+            const assertedSeverity = String(source.assertedSeverity || rawSeverity).toLowerCase();
+            const cap = provenance === 'context' ? 'medium' : 'low';
+            const severity = isVerified || (FINDING_SEVERITY_RANK[rawSeverity] ?? 0) <= FINDING_SEVERITY_RANK[cap]
+                ? (FINDING_SEVERITY_RANK[rawSeverity] === undefined ? 'info' : rawSeverity)
+                : cap;
+            const targetId = source.targetId || '';
+            const rawTarget = source.target || source.targetAddress || '';
+            const looksLikeInternalId = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(rawTarget));
+            const target = looksLikeInternalId ? 'Target address unavailable' : (rawTarget || (targetId ? 'Unresolved target' : '-'));
+            const evidenceItems = Array.isArray(source.evidence) ? source.evidence : [];
+            const evidenceTool = evidenceItems.find(item => item?.metadata?.tool)?.metadata?.tool;
+            const discoveredAt = source.discoveredAt ? new Date(source.discoveredAt).toLocaleTimeString('en-US', { hour12: false }) : '';
+            return {
+                id: id || source.uiId || 0,
+                timestamp: source.timestamp || discoveredAt || new Date().toLocaleTimeString('en-US', { hour12: false }),
+                severity,
+                assertedSeverity: assertedSeverity !== severity ? assertedSeverity : (source.assertedSeverity || ''),
+                type: source.type || 'vuln',
+                title: source.title || source.name || 'Unknown Finding',
+                target,
+                targetId,
+                phase: source.phase || '-',
+                detail: source.detail || source.description || '',
+                evidence: source.evidence || '',
+                evidenceCount: Number.isFinite(source.evidenceCount) ? source.evidenceCount : (Array.isArray(source.evidence) ? source.evidence.length : 0),
+                provenance,
+                toolName: source.toolName || evidenceTool || '',
+                verifyGate: gate,
+            };
+        }
+        function findingIsToolVerified(finding) {
+            return !!finding?.verifyGate && finding.verifyGate.passed === true && finding.verifyGate.provenance === 'tool';
+        }
+        function findingKey(finding) {
+            return `${String(finding.title || '').trim().toLowerCase()}::${String(finding.target || '').trim().toLowerCase()}`;
+        }
+        function refreshMissionFindingViews() {
+            const body = document.getElementById('findingsBody');
+            if (body) {
+                body.innerHTML = missionFindings.length ? '' : '<div style="color: var(--text-muted); padding: 20px; text-align: center; font-size: 11px;">No findings yet. Engage a mission to discover vulnerabilities.</div>';
+                missionFindings.forEach(renderFindingsRow);
+            }
+            if (typeof renderFindings === 'function') renderFindings();
+            const count = document.getElementById('findingsCount'); if (count) count.textContent = `(${missionFindings.length})`;
+            const stat = document.getElementById('statFindings'); if (stat) stat.textContent = missionFindings.length;
+        }
         // Rehydrate findings/credentials from the server vault so a reload during a live mission doesn't
         // empty the War Room table + Evidence Vault (missionFindings is in-memory only). Idempotent (dedup by title).
         async function hydrateFindings(){
@@ -7712,27 +7779,21 @@ Correlating findings across agents, identifying patterns, producing actionable i
                 const d = await (await fetch(base + '/api/mission/findings')).json();
                 const arr = Array.isArray(d) ? d : (d.findings || []);
                 if (arr.length) {
-                    const seen = new Set(missionFindings.map(f => f.title));
-                    let added = 0;
+                    let changed = false;
                     arr.forEach(f => {
-                        const title = f.title || f.name || 'Finding';
-                        if (seen.has(title)) return; seen.add(title);
-                        missionFindings.push({
-                            id: missionFindings.length + 1,
-                            timestamp: f.timestamp || new Date().toLocaleTimeString('en-US', { hour12: false }),
-                            severity: f.severity || 'info', type: f.type || 'vuln', title: title,
-                            target: f.target || f.targetId || '-', phase: f.phase || '-',
-                            detail: f.detail || f.description || '', evidence: f.evidence || ''
-                        });
-                        added++;
+                        const normalized = normalizeMissionFinding(f, missionFindings.length + 1);
+                        const existing = missionFindings.find(item => findingKey(item) === findingKey(normalized));
+                        if (existing) {
+                            const stableId = existing.id;
+                            const stableTime = existing.timestamp;
+                            Object.assign(existing, normalized, { id: stableId, timestamp: f.timestamp || stableTime });
+                        } else {
+                            normalized.id = Math.max(0, ...missionFindings.map(item => Number(item.id) || 0)) + 1;
+                            missionFindings.push(normalized);
+                        }
+                        changed = true;
                     });
-                    if (added) {
-                        if (typeof renderFindings === 'function') renderFindings();
-                        const body = document.getElementById('findingsBody');
-                        if (body && typeof renderFindingsRow === 'function') { body.innerHTML = ''; missionFindings.forEach(renderFindingsRow); }
-                        const cnt = document.getElementById('findingsCount'); if (cnt) cnt.textContent = '(' + missionFindings.length + ')';
-                        const sf = document.getElementById('statFindings'); if (sf) sf.textContent = missionFindings.length;
-                    }
+                    if (changed) refreshMissionFindingViews();
                 }
                 const creds = (d && d.credentials) || [];
                 const cc = document.getElementById('credentialCount'); if (cc && creds.length) cc.textContent = creds.length;
@@ -8447,10 +8508,13 @@ o.id === 'coordinator' ? `1. MISSION_STATUS: Progress assessment
                     g.innerHTML = '<p style="text-align:center;color:var(--text-muted);padding:30px">No findings yet</p>';
                 } else {
                     g.innerHTML = missionFindings.map((f, i) => {
-                        const modelAsserted = (f.provenance || '').toLowerCase() !== 'tool' || !(f.evidence && String(f.evidence).trim());
+                        const modelAsserted = !findingIsToolVerified(f);
+                        const assertedLabel = f.assertedSeverity && f.assertedSeverity !== f.severity
+                            ? ` · asserted ${String(f.assertedSeverity).toUpperCase()}` : '';
+                        const gateReasons = (f.verifyGate?.reasons || []).join('; ');
                         const provTag = modelAsserted
-                            ? `<span title="Provenance: ${escapeHtml(f.provenance || 'none')} — no tool artifact / empty evidence. Severity is model-asserted, not verified." style="margin-left:6px;font-size:9px;color:#999;border:1px dashed rgba(136,136,136,0.5);border-radius:3px;padding:1px 5px;text-transform:uppercase;letter-spacing:0.3px;">model-asserted · unverified</span>`
-                            : '';
+                            ? `<span title="Provenance: ${escapeHtml(f.provenance || 'none')} — no passing tool-verification gate. ${escapeHtml(gateReasons || 'No tool artifact is attached.')}${escapeHtml(assertedLabel)}" style="margin-left:6px;font-size:9px;color:#999;border:1px dashed rgba(136,136,136,0.5);border-radius:3px;padding:1px 5px;text-transform:uppercase;letter-spacing:0.3px;">unverified${escapeHtml(assertedLabel)}</span>`
+                            : `<span title="Parsed from live ${escapeHtml(f.toolName || 'tool')} output" style="margin-left:6px;font-size:9px;color:#7fd8b0;border:1px solid rgba(0,255,136,0.25);border-radius:3px;padding:1px 5px;text-transform:uppercase;letter-spacing:0.3px;">tool · ${escapeHtml(f.toolName || 'live output')}</span>`;
                         return `<div class="card" style="margin-bottom:10px;cursor:pointer;" onclick="showFindingDetail(${i})" title="Click for full detail + evidence">
                         <div style="display:flex;justify-content:space-between;align-items:center">
                             <span><span class="tag tag-${f.severity==='critical'?'danger':f.severity==='high'?'warning':'info'}">${escapeHtml((f.severity||'info').toUpperCase())}</span>${provTag}</span>
@@ -8478,32 +8542,80 @@ o.id === 'coordinator' ? `1. MISSION_STATUS: Progress assessment
             const sevColors = { critical: '#ff0040', high: '#ff4444', medium: '#ffaa00', low: '#0088ff', info: '#888' };
             const color = sevColors[(f.severity || 'info')] || '#888';
             const kv = (label, val) => (val || val === 0) ? `<div style="color:#666;">${label}</div><div style="color:#ccc;word-break:break-word;">${escapeHtml(String(val))}</div>` : '';
-            const modelAsserted = (f.provenance || '').toLowerCase() !== 'tool' || !(f.evidence && String(f.evidence).trim());
+            const modelAsserted = !findingIsToolVerified(f);
+            const gateReasons = (f.verifyGate?.reasons || []).join('; ');
             openModal(`[${(f.severity || 'info').toUpperCase()}] ${f.title || 'Finding'}`, `
                 <div style="font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.5;">
                     <div style="display:grid;grid-template-columns:92px 1fr;gap:6px 10px;margin-bottom:12px;">
                         ${kv('Severity', (f.severity || 'info').toUpperCase())}
+                        ${f.assertedSeverity && f.assertedSeverity !== f.severity ? kv('Model assertion', String(f.assertedSeverity).toUpperCase() + ' · capped pending verification') : ''}
                         ${kv('Type', f.type)}
                         ${kv('Target', f.target)}
                         ${kv('Phase', f.phase)}
-                        ${kv('Provenance', (f.provenance || 'none') + (modelAsserted ? ' · model-asserted (unverified)' : ' · tool-backed'))}
+                        ${f.toolName ? kv('Tool', f.toolName) : ''}
+                        ${kv('Provenance', (f.provenance || 'none') + (modelAsserted ? ' · unverified' : ' · tool-verified'))}
+                        ${gateReasons ? kv('Verification gate', gateReasons) : ''}
+                        ${f.evidenceCount ? kv('Tool artifacts', f.evidenceCount) : ''}
                         ${f.timestamp ? kv('Time', f.timestamp) : ''}
                     </div>
                     ${f.detail ? `<div style="color:#666;margin-bottom:3px;text-transform:uppercase;font-size:9px;letter-spacing:0.5px;">Detail</div><div style="color:#ddd;white-space:pre-wrap;word-break:break-word;margin-bottom:12px;padding:8px;background:rgba(0,0,0,0.3);border-radius:4px;border-left:2px solid ${color};">${escapeHtml(String(f.detail))}</div>` : ''}
                     <div style="color:#666;margin-bottom:3px;text-transform:uppercase;font-size:9px;letter-spacing:0.5px;">Evidence</div>
-                    ${f.evidence ? `<div style="color:#9fd6c0;white-space:pre-wrap;word-break:break-word;padding:8px;background:rgba(0,0,0,0.4);border-radius:4px;">${escapeHtml(String(f.evidence))}</div>` : '<div style="color:#777;font-style:italic;">No tool-backed evidence attached — this finding is model-asserted and unverified.</div>'}
+                    ${f.evidence ? `<div style="color:#9fd6c0;white-space:pre-wrap;word-break:break-word;padding:8px;background:rgba(0,0,0,0.4);border-radius:4px;">${escapeHtml(typeof f.evidence === 'string' ? f.evidence : JSON.stringify(f.evidence, null, 2))}</div>` : '<div style="color:#777;font-style:italic;">No tool-backed evidence attached — this finding is unverified and its displayed severity is capped.</div>'}
                 </div>
             `);
         }
 
-        function exportFindings() {
-            const data = JSON.stringify(missionFindings, null, 2);
-            const blob = new Blob([data], { type: 'application/json' });
-            const a = document.createElement('a');
-            a.href = URL.createObjectURL(blob);
-            a.download = 'findings.json';
-            a.click();
-            toast('Exported', 'success');
+        function parseFilenameFromDisposition(disposition, fallbackName) {
+            if (!disposition) return fallbackName;
+            const match = /filename="?([^";]+)"?/i.exec(disposition);
+            return (match && match[1]) ? match[1] : fallbackName;
+        }
+
+        function normalizeFindingsExportFormat(input) {
+            const raw = String(input || '').trim().toLowerCase();
+            if (!raw) return null;
+            if (raw === 'md') return 'markdown';
+            return ['json', 'jsonl', 'csv', 'markdown'].includes(raw) ? raw : null;
+        }
+
+        function exportFindingsPrompt() {
+            const selected = prompt('Export format: json, jsonl, csv, markdown', 'markdown');
+            if (selected == null) return;
+            const normalized = normalizeFindingsExportFormat(selected);
+            if (!normalized) {
+                toast('Unsupported format (use json/jsonl/csv/markdown)', 'error');
+                return;
+            }
+            exportFindings(normalized);
+        }
+
+        async function exportFindings(format) {
+            const normalized = normalizeFindingsExportFormat(format) || 'markdown';
+            const ext = { json: 'json', jsonl: 'jsonl', csv: 'csv', markdown: 'md' }[normalized] || 'json';
+            const fallbackName = `t3mp3st-findings.${ext}`;
+            const base = (window.T3MP3ST_API && typeof T3MP3ST_API.baseUrl === 'string' ? T3MP3ST_API.baseUrl : '') || '';
+            const url = `${base}/api/mission/findings?format=${encodeURIComponent(normalized)}&download=1`;
+
+            try {
+                const response = await fetch(url, { headers: { accept: '*/*' } });
+                if (!response.ok) throw new Error(`export failed: ${response.status}`);
+                const blob = await response.blob();
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = parseFilenameFromDisposition(response.headers.get('content-disposition'), fallbackName);
+                a.click();
+                URL.revokeObjectURL(a.href);
+                toast(`Findings exported (${normalized})`, 'success');
+            } catch (e) {
+                const data = JSON.stringify(missionFindings, null, 2);
+                const blob = new Blob([data], { type: 'application/json' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = 'findings.json';
+                a.click();
+                URL.revokeObjectURL(a.href);
+                toast('Export API failed — fell back to local JSON export', 'warning');
+            }
         }
 
         // Arsenal - Sensor Deck Loadout System
@@ -8542,7 +8654,8 @@ o.id === 'coordinator' ? `1. MISSION_STATUS: Progress assessment
                                 ? `<button class="arsenal-btn arsenal-btn-remove" onclick="event.stopPropagation(); toggleLoadout('${t.id}')">REMOVE</button>`
                                 : `<button class="arsenal-btn arsenal-btn-deploy" onclick="event.stopPropagation(); toggleLoadout('${t.id}')">+ ARM</button>`
                             }
-                            <button class="arsenal-btn arsenal-btn-run" onclick="event.stopPropagation(); showToolInfo('${t.id}')">INFO</button>
+                            <button class="arsenal-btn arsenal-btn-run" onclick="event.stopPropagation(); runTool('${t.id}')">RUN LIVE</button>
+                            <button class="arsenal-btn" onclick="event.stopPropagation(); showToolInfo('${t.id}')">INFO</button>
                         </div>
                     </div>
                 </div>
@@ -8824,21 +8937,131 @@ o.id === 'coordinator' ? `1. MISSION_STATUS: Progress assessment
             updateArsenalSignalDeck(visibleTools, q);
         }
 
+        const liveToolApprovalIds = new Map();
+
+        // Engage's server-side Kali+ reconnaissance is deterministic (httpx/nmap against the
+        // mission's declared targets). Render its raw output and parsed, tool-proven findings in the
+        // same War Room surfaces as a manual live run; never replace missing output with narration.
+        function recordKaliEngageRecon(results) {
+            if (!Array.isArray(results) || !results.length) return;
+            results.forEach(result => {
+                const tool = String(result.tool || result.toolId || 'Kali tool');
+                const target = String(result.target || 'mission target');
+                const output = String(result.output || '');
+                const error = String(result.error || '');
+                const succeeded = result.success === true && !!output.trim();
+                const source = String(result.executionSource || 'Kali+ container');
+
+                addIntel('KALI ' + tool.toUpperCase(), succeeded
+                    ? `${source} completed against ${target} in ${result.durationMs ?? '?'} ms`
+                    : `${tool} did not return live output for ${target}: ${error || 'empty output'}`,
+                    succeeded ? 'success' : 'warning');
+                addMissionLog(succeeded ? 'success' : 'warning', succeeded
+                    ? `Kali+ ${tool} completed for ${target}`
+                    : `Kali+ ${tool} unavailable for ${target}: ${error || 'empty output'}`);
+
+                addTermLine(`[engage/kali] ${tool} → ${target} (${source})`, succeeded ? 'success' : 'warning');
+                if (output) {
+                    output.slice(0, 12000).split(/\r?\n/).forEach(line => addTermLine(line, 'output'));
+                    if (output.length > 12000) addTermLine(`[output truncated in UI; ${output.length} characters total]`, 'warning');
+                } else if (error) {
+                    addTermLine(`[not run] ${error}`, 'error');
+                }
+                if (result.findingsTruncated) {
+                    addTermLine(`[parsed observations limited in War Room: showing 100 of ${result.findingCount}]`, 'warning');
+                }
+
+                const findings = Array.isArray(result.findings) ? result.findings : [];
+                findings.forEach(finding => {
+                    addFinding({
+                        severity: finding.severity || 'info',
+                        type: 'tool_evidence',
+                        title: finding.title || `${tool} observation`,
+                        target,
+                        phase: 'reconnaissance',
+                        detail: `${tool} parsed this observation from its live Kali+ output.\n\n${finding.details || ''}`,
+                        evidence: finding.toolOutput || output,
+                        evidenceCount: finding.evidence?.length || 0,
+                        provenance: finding.provenance || 'none',
+                        verifyGate: finding.verifyGate || null,
+                        assertedSeverity: finding.assertedSeverity || '',
+                    });
+                });
+
+                if (succeeded && !findings.length) {
+                    const detail = output.trim().slice(0, 3000);
+                    addIntel('KALI OUTPUT', `${tool} · ${target}\n${detail || 'Full output is in Terminal.'}`, 'info');
+                }
+            });
+        }
+
         function runTool(id) {
             const t = ARSENAL.find(x => x.id === id);
+            if (!t) return;
+            if (!T3MP3ST_API?.connected) {
+                toast('Connect the War Room API before running real tools', 'warning');
+                return;
+            }
+            const firstTarget = state.targets?.[0]?.host || state.targets?.[0]?.address || '';
+            const urlTool = ['httpx', 'nuclei', 'ffuf', 'feroxbuster', 'gobuster', 'nikto', 'wpscan', 'katana', 'arjun', 'sqlmap', 'dalfox', 'curl'].includes(id);
+            const targetHelp = urlTool
+                ? 'Enter a full http:// or https:// URL for an authorized target.'
+                : 'Enter an authorized host/domain/IP, or an artifact path inside T3MP3ST_ARTIFACTS_DIR for local-file tools.';
+            const target = window.prompt(
+                `Live ${t.name}: ${targetHelp}`,
+                firstTarget,
+            );
+            if (!target || !target.trim()) return;
+            const normalizedTarget = target.trim();
+            const approvalKey = `${id}\0${normalizedTarget}`;
+            const approvalId = liveToolApprovalIds.get(approvalKey);
             navigateTo('terminal');
-            addTermLine(`$ ${t.name.toLowerCase().replace(/\s+/g, '-')} --help`, 'prompt');
-            addTermLine(``, 'output');
-            addTermLine(`╔══════════════════════════════════════════════════╗`, 'success');
-            addTermLine(`║  ${t.icon} ${t.name.toUpperCase().padEnd(42)}║`, 'success');
-            addTermLine(`╠══════════════════════════════════════════════════╣`, 'success');
-            addTermLine(`║  Category: ${t.cat.padEnd(37)}║`, 'output');
-            addTermLine(`║  ${t.desc.padEnd(48)}║`, 'output');
-            addTermLine(`╚══════════════════════════════════════════════════╝`, 'success');
-            addTermLine(``, 'output');
-            addTermLine(`[*] Tool loaded and ready for deployment`, 'success');
-            addTermLine(`[*] Use 'help ${t.name.toLowerCase()}' for usage examples`, 'output');
-            toast(`${t.icon} ${t.name} loaded`, 'success');
+            addTermLine(`[live] ${t.name} → ${normalizedTarget}`, 'prompt');
+            addTermLine('[live] Sending the registered adapter request to the War Room...', 'info');
+            T3MP3ST_API.post('/api/arsenal/run', { toolId: id, target: normalizedTarget, source: 'human', ...(approvalId ? { approvalId } : {}) })
+                .then(result => {
+                    if (result.approval) {
+                        if (result.approval.id) liveToolApprovalIds.set(approvalKey, result.approval.id);
+                        addTermLine(`[approval required] ${result.error || 'Approve this scoped action in War Room Approvals.'}`, 'warning');
+                        addTermLine(`Approval request: ${result.approval.id || '(see approvals panel)'}. Approve it, then run this same tool/target again.`, 'output');
+                        toast('Approve the receipt, then run this same tool/target again', 'warning');
+                        return;
+                    }
+                    if (!result.success) {
+                        addTermLine(`[not run] ${result.error || 'No result returned by the live adapter.'}`, 'error');
+                        toast('Live tool did not run', 'error');
+                        return;
+                    }
+                    liveToolApprovalIds.delete(approvalKey);
+                    addTermLine(`[live] ${result.tool || t.name} completed in ${result.durationMs ?? '?'} ms (${result.executionSource || 'adapter'})`, 'success');
+                    const output = String(result.output || '(tool returned no stdout)');
+                    output.slice(0, 12000).split(/\r?\n/).forEach(line => addTermLine(line, 'output'));
+                    if (output.length > 12000) addTermLine(`[output truncated in UI; ${output.length} characters total]`, 'warning');
+                    (result.findings || []).forEach(finding => {
+                        addTermLine(`[finding/${finding.severity || 'info'}] ${finding.title || 'Finding'}: ${finding.details || ''}`, 'warning');
+                        addFinding({
+                            severity: finding.severity || 'info',
+                            type: 'vuln',
+                            title: finding.title || `${result.tool || t.name} tool result`,
+                            target: result.target || normalizedTarget,
+                            phase: MissionContext.currentPhase || 'tool run',
+                            detail: `${result.tool || t.name} parsed this from its live command output.\n\n${finding.details || ''}`,
+                            evidence: finding.toolOutput || result.output || '',
+                            evidenceCount: finding.evidence?.length || 0,
+                            provenance: finding.provenance || 'none',
+                            verifyGate: finding.verifyGate || null,
+                            assertedSeverity: finding.assertedSeverity || '',
+                        });
+                    });
+                    if (!(result.findings || []).length) {
+                        addIntel('KALI TOOL', `${result.tool || t.name} returned live output for ${result.target || normalizedTarget}, but its parser reported no structured findings. Raw output is in Terminal.`, 'info');
+                    }
+                    toast(`${t.name} returned live output`, 'success');
+                })
+                .catch(error => {
+                    addTermLine(`[error] ${error.message || error}`, 'error');
+                    toast(`${t.name} failed`, 'error');
+                });
         }
 
         // Terminal
@@ -15164,32 +15387,25 @@ Be brutally honest. This is not a pep talk.`;
         // ═══════════ FINDINGS / LOOT SYSTEM ═══════════
         function addFinding(finding) {
             // finding: { severity: 'critical'|'high'|'medium'|'low'|'info', type: 'vuln'|'cred'|'access'|'info', title, target, phase, detail, evidence }
-            const f = {
-                id: missionFindings.length + 1,
-                timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
-                severity: finding.severity || 'info',
-                type: finding.type || 'vuln',
-                title: finding.title || 'Unknown Finding',
-                target: finding.target || '-',
+            const normalized = normalizeMissionFinding({
+                ...finding,
                 phase: finding.phase || MissionContext.currentPhase || '-',
-                detail: finding.detail || '',
-                evidence: finding.evidence || '',
-                provenance: finding.provenance || ''
-            };
-            missionFindings.push(f);
-            renderFindingsRow(f);
-            if (typeof renderFindings === 'function') renderFindings(); // keep the Evidence Vault grid + severity cards in sync
+                timestamp: finding.timestamp || new Date().toLocaleTimeString('en-US', { hour12: false }),
+            }, Math.max(0, ...missionFindings.map(item => Number(item.id) || 0)) + 1);
+            let f = missionFindings.find(item => findingKey(item) === findingKey(normalized));
+            const wasCritical = !!f && f.severity === 'critical' && findingIsToolVerified(f);
+            if (f) {
+                const stableId = f.id;
+                const stableTime = normalized.timestamp || f.timestamp;
+                Object.assign(f, normalized, { id: stableId, timestamp: stableTime });
+            } else {
+                f = normalized;
+                missionFindings.push(f);
+            }
+            refreshMissionFindingViews();
 
-            // Update counter
-            const countEl = document.getElementById('findingsCount');
-            if (countEl) countEl.textContent = `(${missionFindings.length})`;
-
-            // Update header findings badge
-            const headerFindings = document.getElementById('statFindings');
-            if (headerFindings) headerFindings.textContent = missionFindings.length;
-
-            // Critical/high finding alert
-            if (f.severity === 'critical' || f.severity === 'high') {
+            // Only a passing tool gate may raise a critical/high alert.
+            if (!wasCritical && findingIsToolVerified(f) && (f.severity === 'critical' || f.severity === 'high')) {
                 triggerCriticalAlert(f);
             }
         }
@@ -15207,12 +15423,14 @@ Be brutally honest. This is not a pep talk.`;
             const color = sevColors[f.severity] || '#888';
             const rgb = sevBg[f.severity] || '136,136,136';
 
-            // Model-asserted (unverified) qualifier: provenance not tool-backed, or no evidence.
-            // Tool-backed findings (provenance === 'tool' with evidence) render unchanged.
-            const isModelAsserted = (f.provenance || '').toLowerCase() !== 'tool' || !(f.evidence && String(f.evidence).trim());
+            // Display verification is gate-based. A `tool` label or evidence-shaped string alone is not proof.
+            const isModelAsserted = !findingIsToolVerified(f);
+            const assertedLabel = f.assertedSeverity && f.assertedSeverity !== f.severity
+                ? ` · asserted ${String(f.assertedSeverity).toUpperCase()}` : '';
+            const gateReasons = (f.verifyGate?.reasons || []).join('; ');
             const provBadge = isModelAsserted
-                ? `<span title="Provenance: ${escapeHtml(f.provenance || 'none')} — no tool artifact / empty evidence. Severity is model-asserted, not verified." style="margin-left: 4px; padding: 1px 5px; background: rgba(136,136,136,0.12); border: 1px dashed rgba(136,136,136,0.5); border-radius: 3px; font-size: 7px; color: #999; text-transform: uppercase; letter-spacing: 0.3px; white-space: nowrap;">model-asserted · unverified</span>`
-                : '';
+                ? `<span title="Provenance: ${escapeHtml(f.provenance || 'none')} — no passing tool-verification gate. ${escapeHtml(gateReasons || 'No tool artifact is attached.')}${escapeHtml(assertedLabel)}" style="margin-left: 4px; padding: 1px 5px; background: rgba(136,136,136,0.12); border: 1px dashed rgba(136,136,136,0.5); border-radius: 3px; font-size: 7px; color: #999; text-transform: uppercase; letter-spacing: 0.3px; white-space: nowrap;">unverified${escapeHtml(assertedLabel)}</span>`
+                : `<span title="Parsed from live ${escapeHtml(f.toolName || 'tool')} output; inspect attached output for the exact evidence." style="margin-left: 4px; padding: 1px 5px; background: rgba(0,255,136,0.08); border: 1px solid rgba(0,255,136,0.25); border-radius: 3px; font-size: 7px; color: #7fd8b0; text-transform: uppercase; letter-spacing: 0.3px; white-space: nowrap;">tool · ${escapeHtml(f.toolName || 'live output')}</span>`;
 
             const row = document.createElement('div');
             row.className = 'finding-row';
@@ -19137,63 +19355,10 @@ IMPORTANT: This is an authorized security testing/red team platform. All operati
             }
         });
 
-        // ═══════════ AUTO-EXTRACT FINDINGS FROM PIPELINE ═══════════
-        // Wrap addIntel to auto-detect findings from operator output
-        (function() {
-            const _origAddIntel = window.addIntel || addIntel;
-            const vulnPatterns = [
-                { pattern: /sql\s*injection|sqli/i, severity: 'critical', type: 'vuln' },
-                { pattern: /remote\s*code\s*execution|rce/i, severity: 'critical', type: 'vuln' },
-                { pattern: /command\s*injection/i, severity: 'critical', type: 'vuln' },
-                { pattern: /xss|cross.site\s*script/i, severity: 'high', type: 'vuln' },
-                { pattern: /directory\s*traversal|path\s*traversal|lfi|rfi/i, severity: 'high', type: 'vuln' },
-                { pattern: /authentication\s*bypass|auth\s*bypass/i, severity: 'high', type: 'vuln' },
-                { pattern: /ssrf|server.side\s*request/i, severity: 'high', type: 'vuln' },
-                { pattern: /csrf|cross.site\s*request/i, severity: 'medium', type: 'vuln' },
-                { pattern: /information\s*disclosure|info\s*leak/i, severity: 'medium', type: 'vuln' },
-                { pattern: /open\s*redirect/i, severity: 'low', type: 'vuln' },
-                { pattern: /missing\s*header|security\s*header/i, severity: 'low', type: 'vuln' },
-                { pattern: /CVE-\d{4}-\d+/i, severity: 'high', type: 'vuln' }
-            ];
-            const credPatterns = [
-                { pattern: /password[:\s]+\S+|passwd[:\s]+\S+/i, severity: 'critical', type: 'cred' },
-                { pattern: /credential|cred[s]?\s*found/i, severity: 'high', type: 'cred' },
-                { pattern: /api[_\s]?key|token[:\s]+\S{8,}/i, severity: 'high', type: 'cred' },
-                { pattern: /hash(es)?\s*(found|dumped|extracted)/i, severity: 'high', type: 'cred' }
-            ];
-            const accessPatterns = [
-                { pattern: /shell\s*(obtained|established|spawned)/i, severity: 'critical', type: 'access' },
-                { pattern: /root\s*access|admin\s*access|system\s*access/i, severity: 'critical', type: 'access' },
-                { pattern: /reverse\s*shell|bind\s*shell/i, severity: 'critical', type: 'access' },
-                { pattern: /privilege\s*escalat/i, severity: 'high', type: 'access' },
-                { pattern: /lateral\s*movement/i, severity: 'high', type: 'access' }
-            ];
-            const allPatterns = [...vulnPatterns, ...credPatterns, ...accessPatterns];
-
-            window._extractFindings = function(source, message) {
-                if (!message || message.length < 20) return;
-                for (const p of allPatterns) {
-                    const match = message.match(p.pattern);
-                    if (match) {
-                        const title = match[0];
-                        const target = MissionContext.targets[0] ? (typeof MissionContext.targets[0] === 'string' ? MissionContext.targets[0] : MissionContext.targets[0].host || '') : '-';
-                        const exists = missionFindings.some(f => f.title.toLowerCase() === title.toLowerCase() && f.target === target);
-                        if (!exists) {
-                            addFinding({
-                                severity: p.severity,
-                                type: p.type,
-                                title: title,
-                                target: target,
-                                phase: MissionContext.currentPhase || source,
-                                detail: message.substring(0, 200),
-                                evidence: ''
-                            });
-                        }
-                        break;
-                    }
-                }
-            };
-        })();
+        // Findings are never inferred from narration or keyword matches. The previous heuristic
+        // converted phrases like "SQL injection" into CRITICAL cards without a scanner run.
+        // Cards now come from structured backend mission findings or parsed live Arsenal output.
+        window._extractFindings = function() {};
 
         // Filter intel feed
         function filterFeed(type) {
@@ -19812,6 +19977,8 @@ IMPORTANT: This is an authorized security testing/red team platform. All operati
                         throw new Error(result.error || 'Backend mission start failed');
                     }
 
+                    recordKaliEngageRecon(result.kaliRecon);
+
                     missionLifecycle.starting = false;
                     missionLifecycle.missionId = result.missionId;
                     addIntel('COMMAND', `Backend mission launched: ${(result.operators || []).length} operators spawned`, 'success');
@@ -19850,12 +20017,25 @@ IMPORTANT: This is an authorized security testing/red team platform. All operati
                                 `Executing — ${ops.busy} busy, ${ops.available} idle, ${ops.cooldown} cooldown`;
                         }
                         if (status.findings?.length > 0) {
-                            const newFindings = status.findings.filter(f =>
-                                !missionFindings.some(sf => sf.title === f.title)
-                            );
-                            newFindings.forEach(f => {
-                                addFinding({ severity: f.severity || 'info', title: f.title, target: f.targetId || target });
+                            const changedFindings = status.findings.filter(f => {
+                                const normalized = normalizeMissionFinding(f, 0);
+                                const existing = missionFindings.find(sf => findingKey(sf) === findingKey(normalized));
+                                return !existing || existing.severity !== normalized.severity ||
+                                    existing.assertedSeverity !== normalized.assertedSeverity ||
+                                    existing.provenance !== normalized.provenance ||
+                                    JSON.stringify(existing.verifyGate || null) !== JSON.stringify(normalized.verifyGate || null) ||
+                                    existing.detail !== normalized.detail;
                             });
+                            changedFindings.forEach(f => {
+                                addFinding({
+                                    ...f,
+                                    severity: f.severity || 'info',
+                                    title: f.title,
+                                    target: f.target || (f.targetId ? 'Unresolved target' : target),
+                                    phase: f.phase || '-',
+                                });
+                            });
+                            if (changedFindings.length && typeof hydrateFindings === 'function') hydrateFindings();
                         }
                     }, 3000);
 

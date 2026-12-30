@@ -582,7 +582,7 @@ class AnthropicAdapter implements LLMProviderAdapter {
       }));
     }
 
-    const response = await fetch(url, {
+    const send = () => fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -592,6 +592,17 @@ class AnthropicAdapter implements LLMProviderAdapter {
       body: JSON.stringify(requestBody),
       signal: AbortSignal.timeout(this.config.timeout || 60000),
     });
+
+    let response = await send();
+    // Newer Anthropic models reject temperature. Retry only the explicit
+    // deprecation error, preserving all other API failures.
+    if (response.status === 400 && 'temperature' in requestBody) {
+      const errorBody = await response.clone().json().catch(() => null) as { error?: { message?: string } } | null;
+      if (/temperature.*deprecated/i.test(errorBody?.error?.message ?? '')) {
+        delete requestBody.temperature;
+        response = await send();
+      }
+    }
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -693,10 +704,15 @@ class OpenAIAdapter implements LLMProviderAdapter {
     const baseUrl = this.config.baseUrl || 'https://api.openai.com/v1';
     const url = `${baseUrl}/chat/completions`;
 
+    const maxTokens = options?.maxTokens || this.config.maxTokens || 4096;
     const requestBody: Record<string, unknown> = {
       model: this.config.model,
       messages: this.formatMessages(messages),
-      max_tokens: options?.maxTokens || this.config.maxTokens || 4096,
+      // Newer OpenAI models (gpt-4o, o1, etc.) require max_completion_tokens.
+      // Older models accept max_tokens. Send the appropriate one based on model.
+      ...(this.config.model.startsWith('o1') || this.config.model.startsWith('o3') || this.config.model.includes('gpt-4o')
+        ? { max_completion_tokens: maxTokens }
+        : { max_tokens: maxTokens }),
       temperature: options?.temperature ?? this.config.temperature ?? 0.7,
       top_p: options?.topP,
       stop: options?.stopSequences,
@@ -1040,7 +1056,7 @@ class LocalAdapter implements LLMProviderAdapter {
     const tryNative = this.shouldTryNativeTools() && !!options?.tools?.length;
 
     const requestBody: Record<string, unknown> = openaiWire
-      ? { model: this.config.model, messages: wireMessages, max_tokens: maxTokens, temperature, stream: false }
+      ? { model: this.config.model, messages: wireMessages, max_completion_tokens: maxTokens, temperature, stream: false }
       : { model: this.config.model, messages: wireMessages, stream: false, options: { num_predict: maxTokens, temperature } };
 
     if (tryNative && options?.tools) {

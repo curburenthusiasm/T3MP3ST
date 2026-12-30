@@ -11,8 +11,8 @@ import {
 // ─────────────────────────────────────────────────────────────────────────────
 // ARSENAL COUNT HONESTY — the "advertised = real, and nothing is silently dead".
 //
-// The arsenal advertises "111 tools". verify-claims defends that number by counting
-// `id:`/`name:` source lines — a SOURCE-LINE count, which would keep passing even if
+// The arsenal advertises "129 registered entries". verify-claims defends that number by counting
+// `id:`/`name:` source lines and imported built-ins — a SOURCE-LINE count, which would keep passing even if
 // an entry became uncallable. This test locks the number to the REAL registered arrays
 // and, more importantly, pins the invariant that makes the count honest:
 //
@@ -34,7 +34,7 @@ const isGated = (a: ToolAdapter) =>
   a.execution === 'catalog_only' || a.execution === 'import_only';
 
 describe('arsenal count honesty (advertised = real registered surface)', () => {
-  it('the advertised "111 tools" stays synchronized with the registered catalog', () => {
+  it('the advertised "129 tools" stays synchronized with the registered catalog', () => {
     const total = TOOL_ADAPTERS.length + BUILTIN_TOOLS.length + EXTERNAL_TOOLS.length;
     // Locks the headline to code. If the arsenal grows/shrinks, update this AND the
     // README / verify-claims headline together — that is the point of the lock.
@@ -43,7 +43,7 @@ describe('arsenal count honesty (advertised = real registered surface)', () => {
       `arsenal entry count drifted (adapters=${TOOL_ADAPTERS.length}, ` +
         `built-ins=${BUILTIN_TOOLS.length}, externals=${EXTERNAL_TOOLS.length}) — ` +
         'update the README / verify-claims headline to match',
-    ).toBe(121); // 75 adapters (including WPScan) + 42 built-ins + 4 externals
+    ).toBe(129); // 83 adapters + 42 built-ins + 4 externals
     expect(total).toBeGreaterThanOrEqual(80); // stays consistent with verify-claims' `>= 80` gate
   });
 

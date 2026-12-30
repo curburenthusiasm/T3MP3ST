@@ -1,3 +1,4 @@
+import { reportClaims } from '../reporting/observation.js';
 /**
  * T3MP3ST Agent Loop
  *
@@ -187,10 +188,7 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
       );
 
       if (toolStep.toolResult?.findings) {
-        const out = String(toolStep.toolResult.output ?? '').slice(0, 4000);
-        for (const tf of toolStep.toolResult.findings) {
-          allFindings.push({ ...tf, provenance: 'tool', toolName: bootstrapCall.name, toolOutput: out || tf.details });
-        }
+        allFindings.push(...reportClaims(bootstrapCall.name, toolStep.toolResult, toolDefs));
       }
 
       messages.push({
@@ -280,10 +278,7 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
 
             // Collect findings — tag with REAL tool provenance (the output that backs them)
             if (toolStep.toolResult?.findings) {
-              const out = String(toolStep.toolResult.output ?? '').slice(0, 4000);
-              for (const tf of toolStep.toolResult.findings) {
-                allFindings.push({ ...tf, provenance: 'tool', toolName: toolCall.name, toolOutput: out || tf.details });
-              }
+              allFindings.push(...reportClaims(toolCall.name, toolStep.toolResult, toolDefs));
             }
 
             // Build tool result content
@@ -341,8 +336,8 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
           }
 
           const result: AgentResult = {
-            success: true,
-            summary: response.content,
+            success: toolDefs.length === 0 || steps.some(step => step.toolResult?.success === true),
+            summary: this.executionSummary(steps),
             steps,
             findings: allFindings,
             iterations: i + 1,
@@ -394,8 +389,8 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
     }
 
     const result: AgentResult = {
-      success: allFindings.length > 0 || steps.some(s => s.toolResult?.success),
-      summary,
+      success: toolDefs.length === 0 || steps.some(step => step.toolResult?.success === true),
+      summary: this.executionSummary(steps),
       steps,
       findings: allFindings,
       iterations: this.options.maxIterations,
@@ -439,6 +434,17 @@ export class AgentLoop extends EventEmitter<AgentEvents> {
     }
 
     return undefined;
+  }
+
+  /** Public completion text is derived from executions, never the model's claim of using tools. */
+  private executionSummary(steps: AgentStep[]): string {
+    const calls = steps.filter(step => step.type === 'tool_call');
+    const successful = calls.filter(step => step.toolResult?.success === true);
+    const failed = calls.length - successful.length;
+    const names = [...new Set(successful.map(step => step.toolName).filter((name): name is string => Boolean(name)))];
+    return `Tool execution record: ${successful.length} successful, ${failed} failed or rejected. ` +
+      (names.length ? `Successfully executed: ${names.join(', ')}.` : 'No tools successfully executed.') +
+      ' Model debrief claims are not execution evidence; review findings against the recorded outputs.';
   }
 
   /**
